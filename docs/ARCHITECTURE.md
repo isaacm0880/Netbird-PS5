@@ -149,6 +149,16 @@ sessions, and shut down at the application level. The same peer identity and
 assigned NetBird IP survived relaunches. The peer appeared in the dashboard.
 Actual application bytes through the tunnel have not yet been verified.
 
+Hardware testing of `8e4384b` additionally confirmed persistent service
+startup, stable peer identity and assigned IP, correct dashboard online/offline
+status, WireGuard peer connections, resource diagnostics, duplicate-instance
+rejection (`NetBird is already running (PID: 386)`), Payload Manager
+termination, SIGTERM cancellation of reconnect loops, clean exit code 0 and
+native lock release. The Linux `nc -N` sender stayed open after service
+detachment and even after termination; the new socket write-side shutdown is
+intended to address this and remains untested on PS5. A roughly 20-second gap
+before first terminal output also remains to be measured by stage.
+
 The first client ELF crashed while FreeBSD `GetInfo` tried to run `uname` and
 indexed an absent version token; `/etc/os-release` was also absent. The
 reproducible `patches/netbird-ps5.patch` excludes PS5 from that provider and
@@ -177,7 +187,9 @@ source repository.
 The known-working probe, first client ELF and latest hardware-validated client
 ELF are preserved locally as `out/netbird-probe-m0-working.elf`,
 `out/netbird-ps5-first-hardware.elf` and
-`out/netbird-ps5-hardware-working.elf`. The new `out/netbird-ps5.elf` has not
+`out/netbird-ps5-hardware-working.elf`. The persistent service validated from
+`8e4384b` is `out/netbird-ps5-service-hardware-working.elf`. The new
+`out/netbird-ps5.elf` has not
 been tested on PS5 hardware.
 
 ### Single-instance protection
@@ -193,17 +205,16 @@ informational; the advisory lock controls exclusion. The lock file is never
 unlinked, so process termination and reboot release the kernel lock without
 creating a stale-file race. The descriptor has `FD_CLOEXEC`, remains open
 across the direct Go image jump, and closes at process exit. Go checks that
-the native lock descriptor still exists before loading configuration. Host tests cover simultaneous launches, duplicate rejection,
-normal release and stale PID recovery. The syscall and filesystem check must
-still be confirmed on the PS5 itself. Older backup ELFs predate the lock;
+the native lock descriptor still exists before loading configuration. Host
+tests cover simultaneous launches, duplicate rejection, normal release and
+stale PID recovery. PS5 testing of `8e4384b` confirmed duplicate rejection
+and lock release after termination. Older backup ELFs predate the lock;
 do not launch one alongside this service.
 
-The launcher sets its process name to `netbird-ps5.elf`. Payload Manager showed
-two failed launch PIDs and appeared to show them again after termination on
-2026-12-09. Whether those are surviving processes, stale UI entries or new
-launches is unresolved. Compare the PID and timestamp of each launcher start
-line after termination. The watchdog cannot relaunch: it only disarms or sends
-SIGKILL to its own PID on expiry.
+The launcher sets its process name to `netbird-ps5.elf`. Hardware testing of
+`8e4384b` confirmed Payload Manager termination, SIGTERM cancellation of
+reconnect loops, clean exit code 0 and lock release. The watchdog cannot
+relaunch: it only disarms or sends SIGKILL to its own PID on expiry.
 SIGINT and SIGTERM request graceful shutdown. A forced termination closes the
 process lock via the kernel.
 
@@ -212,8 +223,13 @@ process lock via the kernel.
 Omitting `mode` retains the existing bounded `diagnostic` session. Explicit
 `"mode":"service"` runs until signalled or terminated. The launcher saves the
 sender on a dedicated descriptor while redirecting Go stdout and stderr to
-the launcher log. Service mode closes the sender and stdin only after the
-embedded client and listeners start successfully;
+the launcher log. Service mode shuts down the sender socket write side and
+closes the sender and stdin only after the embedded client and listeners start
+successfully. Write-side shutdown is needed because another descriptor in
+the loader may still refer to the socket; plain close left Linux `nc -N`
+waiting even after service termination on `8e4384b`. The new shutdown path
+still needs PS5 validation. The launcher logs fd identities to distinguish
+stdio, sender, lock and watchdog descriptors;
 application and upstream logs continue in a rotating file. The launcher
 captures Go stderr and panic traces in `/data/netbird/launcher.log`. Its
 240-second native watchdog now protects only initial startup: Go disarms it
@@ -237,6 +253,31 @@ truncated when it exceeds 1 MiB during a running service; its most recent
 panic trace can be lost after that truncation, so retrieve crash logs soon.
 The fixed scheduling class 3/767 and GOMAXPROCS=4 remain in effect.
 
+### Sender timing and notifications
+
+The native launcher records a monotonic start time before setup and passes it
+to Go. Launcher, image copy/relocation and Go startup checkpoints report
+elapsed milliseconds. The first native line occurs only after the ELF loader
+has accepted and started the payload, so its absence during upload cannot be
+attributed to Go or NetBird. Use `scripts/measure-elf-send.py` to measure TCP
+`sendall` separately from the gap to first output and sender EOF. `sendall`
+includes TCP backpressure but does not prove the loader has finished mapping
+the ELF. Compare the script's intervals with launcher and Go stage times to
+locate the delay. The build already uses `-s -w -trimpath`; the embedded Go
+binary dominates the 38 MB ELF. No compression or unverified loader changes
+are used.
+
+`notifications` defaults to `true`; set it to `false` to suppress native and
+Go pop-ups. The native launcher uses the PS5 SDK notification request for
+duplicate launches and early native failures. The pure-Go client writes the
+same request layout to `/dev/notification0` for confirmed connection, Go
+startup failure and intentional service shutdown. Connected is shown once per
+service lifetime after management and signalling are connected and a valid
+assigned NetBird IP is available. Automatic reconnects do not repeat it.
+Notification errors are logged and ignored. The request layout follows the
+local upstream PS5 Tailscale implementation and retains its attribution.
+These pop-ups have not yet been tested on PS5 hardware.
+
 ### 2026-12-09 service startup regression
 
 The hardware-validated `103be18` client connected using an existing identity.
@@ -257,15 +298,18 @@ configuration, log open, logging setup, TLS, embedded client setup, signal
 setup, and NetBird start. Failures include the actual error and numeric errno
 when available. It no longer needs `/dev/null` to detach; it also avoids
 changing permissions on an already open application log and rejects unsafe
-existing permissions. The specific hardware cause remains unconfirmed until
-the new ELF is run. SIGINT/SIGTERM are logged and cancel reconnect loops.
-The launcher duplicates only sender stdout, then uses `dup2` on descriptors
-1 and 2; Go closes only the saved sender descriptor and stdin after startup.
+existing permissions. `8e4384b` then started successfully on hardware, but
+the earlier failing operation was not isolated. SIGINT/SIGTERM are logged and
+cancel reconnect loops.
+The launcher duplicates a sender socket from stdout, stderr or stdin (preferring
+stdout when it is a socket), then uses `dup2` on descriptors 1 and 2; Go
+shuts down and closes only the saved sender descriptor and closes stdin after
+startup.
 The lock descriptor is never passed to `dup2` or closed during detachment.
 SIGKILL cannot be caught. Native `goload_enter` jumps to Go without returning,
 and patched Go `runtime.exit` uses process-wide `SYS_exit`; a normal Go exit
-ends the native watchdog thread and releases the lock. Hardware testing must
-confirm the PS5 kernel and Payload Manager follow that lifecycle.
+ends the native watchdog thread and releases the lock. Hardware testing of
+`8e4384b` confirmed that lifecycle through Payload Manager termination.
 
 ### TCP forwarding and application tests
 
@@ -303,6 +347,7 @@ Existing configurations keep diagnostic mode and have no listeners.
 | --- | --- | --- |
 | `management_url`, `setup_key`, `hostname`, `log_level` | existing values; hostname `PS5` | Existing enrollment and logging options. |
 | `mode` | `diagnostic` | `diagnostic` or `service`. |
+| `notifications` | `true` | Best-effort PS5 connection, duplicate, startup failure and intentional shutdown pop-ups. |
 | `startup_timeout`, `diagnostic_duration` | `90s`, `60s` | Startup cap (at most 120s) and diagnostic session cap (at most 90s). |
 | `tcp_forwards` | `[]` | Up to 16 `{name,netbird_port,local_address,max_connections}` entries. |
 | `echo` | disabled | `{enabled,port,max_connections}` overlay echo listener. |
@@ -357,12 +402,24 @@ configuration or identity):
 ```fish
 set -l PS5_LAN_IP 192.168.0.212
 set -l FTP_PORT REPLACE_WITH_CONSOLE_FTP_PORT
-nc -N $PS5_LAN_IP 9021 < out/netbird-ps5.elf
+python3 scripts/measure-elf-send.py out/netbird-ps5.elf $PS5_LAN_IP 9021
 curl --fail "ftp://$PS5_LAN_IP:$FTP_PORT//data/netbird/launcher.log" -o /tmp/netbird-launcher.log
 curl --fail "ftp://$PS5_LAN_IP:$FTP_PORT//data/netbird/netbird-ps5.log" -o /tmp/netbird-app.log
 tail -n 80 /tmp/netbird-launcher.log
 tail -n 80 /tmp/netbird-app.log
 ```
+
+The script prints TCP connect time, time spent writing the ELF to the socket,
+time from completed write to first payload output, and time until sender EOF.
+Compare with `stage=native_entry`, `goload: stage=copy_relocate`, `goload:
+stage=go_entry`, and Go `elapsed_ms` lines. The sender should receive EOF soon
+after `stage=service_active complete` while the service remains online. If it
+does not, capture `fd_identity` and `sender detach` lines and check whether
+`shutdown fd` failed. Then check that a second launch shows the duplicate
+notification, that a connected pop-up contains the assigned NetBird IP, and
+that intentional Payload Manager termination shows `NetBird disconnected`.
+Set `"notifications":false` in `config.json` to test suppression; existing
+configurations default to enabled. Restore the original config after testing.
 
 First confirm `stage=service_active complete` and a fresh app log entry. Then
 send the ELF a second time while the first PID remains active: the second

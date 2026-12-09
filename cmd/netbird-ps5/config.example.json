@@ -4,6 +4,7 @@
   "hostname": "PS5",
   "log_level": "info",
   "mode": "diagnostic",
+  "notifications": true,
   "startup_timeout": "90s",
   "diagnostic_duration": "60s",
   "tcp_forwards": [],

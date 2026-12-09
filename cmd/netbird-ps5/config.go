@@ -26,6 +26,7 @@ type config struct {
 	Hostname              string             `json:"hostname"`
 	LogLevel              string             `json:"log_level"`
 	Mode                  string             `json:"mode"`
+	Notifications         *bool              `json:"notifications"`
 	StartupTimeout        string             `json:"startup_timeout"`
 	DiagnosticDuration    string             `json:"diagnostic_duration"`
 	TCPForwards           []forwardConfig    `json:"tcp_forwards"`
@@ -42,6 +43,8 @@ type config struct {
 	LogBackups            int                `json:"log_backups"`
 	runtime               runtimeOptions
 }
+
+func (cfg config) notificationsEnabled() bool { return cfg.Notifications == nil || *cfg.Notifications }
 
 type forwardConfig struct {
 	Name           string `json:"name"`

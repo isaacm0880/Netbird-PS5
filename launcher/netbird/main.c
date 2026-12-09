@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <signal.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/mman.h>
@@ -17,6 +18,7 @@
 #include "goload.h"
 #include "instance_lock.h"
 #include "report.h"
+#include "notify.h"
 
 #ifndef GO_IMAGE
 #error "GO_IMAGE must name the Go binary to embed"
@@ -153,8 +155,20 @@ start_watchdog(int *write_fd) {
 }
 #endif
 
+static void log_descriptor_identity(const char *label, int fd) {
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st)) {
+    report_log("launcher: fd_identity label=%s fd=%d unavailable errno=%d", label, fd, errno);
+    return;
+  }
+  report_log("launcher: fd_identity label=%s fd=%d type=%#o dev=%llu ino=%llu", label, fd,
+             (unsigned)(st.st_mode & S_IFMT), (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
+}
+
 int
 main(int argc, char **argv) {
+  struct timespec launch_time = {0};
+  (void)clock_gettime(CLOCK_MONOTONIC, &launch_time);
   pid_t pid = getpid();
   intptr_t rootvnode;
   unsigned firmware = kernel_get_fw_version();
@@ -162,6 +176,7 @@ main(int argc, char **argv) {
   char watchdog_env[32] = "";
   char sender_env[32] = "";
   char lock_env[32];
+  char launch_env[64];
   int watchdog_fd = -1;
   int sender_fd = -1;
   char lock_message[160];
@@ -181,6 +196,9 @@ main(int argc, char **argv) {
   kernel_set_ucred_svgid(pid, 0);
 
   report_begin();
+  unsigned long long launch_ns = (unsigned long long)launch_time.tv_sec * 1000000000ULL + (unsigned long long)launch_time.tv_nsec;
+  snprintf(launch_env, sizeof(launch_env), "PS5_LAUNCH_MONO_NS=%llu", launch_ns);
+  report_log("launcher: stage=native_entry pid=%d mono_ns=%llu", (int)pid, launch_ns);
 
   if (leave_realtime_class()) {
     /* Without this a runaway goroutine could hang the console, so do not
@@ -193,11 +211,17 @@ main(int argc, char **argv) {
   mkdir("/data/netbird", 0700);
   int lock_fd = instance_lock_acquire("/data/netbird/netbird.lock", lock_message, sizeof(lock_message));
   if (lock_fd < 0) {
-    report_fail("%s", lock_message);
+    if (lock_fd == -2) {
+      report_log("%s", lock_message);
+      ps5_notify("NetBird is already running");
+    } else {
+      report_fail("%s", lock_message);
+    }
     return 1;
   }
   report_rotate_if_needed();
   report_log("%s fd=%d", lock_message, lock_fd);
+  report_log("launcher: stage=lock_acquired pid=%d", (int)pid);
   snprintf(lock_env, sizeof(lock_env), "PS5_LOCK_FD=%d", lock_fd);
 
 #ifdef GOLOAD_WATCHDOG
@@ -229,6 +253,12 @@ main(int argc, char **argv) {
   }
   if (sender_fd >= 0) snprintf(sender_env, sizeof(sender_env), "PS5_SENDER_FD=%d", sender_fd);
   report_log("launcher: stdio prepared pid=%d sender_fd=%d lock_fd=%d", (int)pid, sender_fd, lock_fd);
+  log_descriptor_identity("stdin", 0);
+  log_descriptor_identity("stdout_log", 1);
+  log_descriptor_identity("stderr_sender", 2);
+  log_descriptor_identity("saved_sender", sender_fd);
+  log_descriptor_identity("lock", lock_fd);
+  if (watchdog_fd >= 0) log_descriptor_identity("watchdog_write", watchdog_fd);
 
   char *envp[] = {
       "HOME=/data/netbird",
@@ -242,6 +272,7 @@ main(int argc, char **argv) {
       watchdog_env,
       sender_env,
       lock_env,
+      launch_env,
       "GOTRACEBACK=all",
       0,
   };

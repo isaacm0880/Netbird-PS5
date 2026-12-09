@@ -13,6 +13,7 @@
 #include <ps5/kernel.h>
 
 #include "report.h"
+#include "notify.h"
 
 #define DATA_DIR "/data/netbird"
 #define LOG_MAX_SIZE (1024 * 1024)
@@ -83,11 +84,19 @@ report_fail(const char *fmt, ...) {
   va_end(ap);
   fprintf(stderr, "%s\n", line);
   log_line(line);
+  ps5_notify("NetBird failed to start\nCheck /data/netbird/launcher.log");
 }
 
 int
 report_prepare_sender(int *sender_fd) {
-  int saved = dup(1);
+  int source = 1;
+  struct stat st;
+  if (fstat(source, &st) || !S_ISSOCK(st.st_mode)) {
+    if (!fstat(2, &st) && S_ISSOCK(st.st_mode)) source = 2;
+    else if (!fstat(0, &st) && S_ISSOCK(st.st_mode)) source = 0;
+  }
+  int saved = dup(source);
+  if (saved < 0 && source != 1) saved = dup(1);
   if (saved < 0) saved = dup(2);
   if (saved < 0) return -errno;
   int fd = log_open();

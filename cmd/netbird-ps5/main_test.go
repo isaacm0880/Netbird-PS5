@@ -32,11 +32,42 @@ func TestLoadConfigRejectsExposedSecretAndTrailingData(t *testing.T) {
 	if cfg.Hostname != "PS5" || cfg.Mode != "diagnostic" || len(cfg.TCPForwards) != 0 || cfg.Echo.Enabled || startup != 90*time.Second || diagnostic != 60*time.Second {
 		t.Fatalf("defaults: %+v %s %s", cfg, startup, diagnostic)
 	}
+	if !cfg.notificationsEnabled() {
+		t.Fatal("notifications should default to enabled")
+	}
 	if err := os.WriteFile(path, []byte(body+` {}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := loadConfig(path); err == nil {
 		t.Fatal("multiple values accepted")
+	}
+}
+
+func TestNotificationConfigurationAndAssignedIP(t *testing.T) {
+	dir := t.TempDir()
+	key, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "peer.json"), []byte(`{"PrivateKey":"`+key.String()+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"notifications":false,"mode":"service"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.notificationsEnabled() {
+		t.Fatal("notifications:false ignored")
+	}
+	if notifyConnected(false, "") || notifyConnected(false, "not-an-ip") {
+		t.Fatal("invalid assigned IP accepted")
+	}
+	if !notifyConnected(false, "100.64.1.2") {
+		t.Fatal("valid overlay IP rejected")
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/netbirdio/netbird/client/embed"
+	"golang.org/x/sys/unix"
 )
 
 // lineRedactor keeps each log line together so a setup key is removed even
@@ -31,6 +32,7 @@ type lineRedactor struct {
 
 var startupSecret string
 var savedSender *os.File
+var startupNotificationsEnabled = true
 
 func (w *lineRedactor) Write(p []byte) (int, error) {
 	w.mu.Lock()
@@ -75,6 +77,7 @@ func main() {
 		}
 		startupReport("exit: pid=%d code=1", os.Getpid())
 		startupReport("lock lifecycle: process exit releases native lock fd=%s", os.Getenv("PS5_LOCK_FD"))
+		notifyBestEffort(startupNotificationsEnabled, "NetBird failed to start\nCheck /data/netbird/launcher.log")
 		os.Exit(1)
 	}
 	startupReport("exit: pid=%d code=0", os.Getpid())
@@ -84,7 +87,14 @@ func main() {
 // stderr is captured by the native launcher before Go starts. The saved
 // sender descriptor is separate from stdout/stderr so EPIPE cannot kill Go.
 func startupReport(format string, args ...any) {
-	line := fmt.Sprintf("netbird-ps5: pid=%d %s\n", os.Getpid(), fmt.Sprintf(format, args...))
+	elapsed := ""
+	if start, err := strconv.ParseInt(os.Getenv("PS5_LAUNCH_MONO_NS"), 10, 64); err == nil && start > 0 {
+		var now unix.Timespec
+		if unix.ClockGettime(unix.CLOCK_MONOTONIC, &now) == nil {
+			elapsed = fmt.Sprintf(" elapsed_ms=%d", (now.Sec*1e9+now.Nsec-start)/1e6)
+		}
+	}
+	line := fmt.Sprintf("netbird-ps5: %s pid=%d%s %s\n", time.Now().UTC().Format(time.RFC3339Nano), os.Getpid(), elapsed, fmt.Sprintf(format, args...))
 	if startupSecret != "" {
 		line = strings.ReplaceAll(line, startupSecret, "[REDACTED]")
 	}
@@ -105,16 +115,29 @@ func senderWriter() *os.File {
 
 func closeSender() {
 	if fd, err := strconv.Atoi(os.Getenv("PS5_SENDER_FD")); err == nil && fd >= 3 {
-		startupReport("sender detach: closing fd=%d after successful startup", fd)
+		startupReport("sender detach: shutting down write side fd=%d", fd)
+		// SHUT_WR sends FIN even when the ELF loader still holds another
+		// descriptor for this socket. Closing our duplicate alone cannot.
+		if err := shutdownSender(fd); err != nil {
+			startupReport("sender detach: shutdown fd=%d failed: %v", fd, err)
+		}
 		if savedSender != nil {
-			_ = savedSender.Close()
+			if err := savedSender.Close(); err != nil {
+				startupReport("sender detach: close fd=%d failed: %v", fd, err)
+			}
 		} else {
-			_ = syscall.Close(fd)
+			if err := syscall.Close(fd); err != nil {
+				startupReport("sender detach: close fd=%d failed: %v", fd, err)
+			}
 		}
 		_ = os.Unsetenv("PS5_SENDER_FD")
 	}
-	_ = os.Stdin.Close()
+	if err := os.Stdin.Close(); err != nil {
+		startupReport("sender detach: close stdin failed: %v", err)
+	}
 }
+
+func shutdownSender(fd int) error { return syscall.Shutdown(fd, syscall.SHUT_WR) }
 
 func run() (runErr error) {
 	startupReport("stage=data_directory begin")
@@ -136,6 +159,7 @@ func run() (runErr error) {
 	}
 	startupReport("stage=config_load complete mode=%s", cfg.Mode)
 	startupSecret = cfg.SetupKey
+	startupNotificationsEnabled = cfg.notificationsEnabled()
 	startupReport("stage=log_open begin")
 	f, err := openRotatingLog(dataDir+"/netbird-ps5.log", cfg.LogMaxBytes, cfg.LogBackups)
 	if err != nil {
@@ -254,6 +278,7 @@ func runDiagnostic(ctx context.Context, client *embed.Client, cfg config, startu
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	established := false
+	connectedNotificationSent := false
 	var lastOutbound time.Time
 	for {
 		connected, err := reportStatus(client)
@@ -261,6 +286,9 @@ func runDiagnostic(ctx context.Context, client *embed.Client, cfg config, startu
 			log.Printf("status error: %v", err)
 		}
 		established = connected
+		if connected && !connectedNotificationSent {
+			connectedNotificationSent = notifyConnected(cfg.notificationsEnabled(), client.SnapshotStatus().LocalPeerState.IP)
+		}
 		if cfg.OutboundTest.Enabled && time.Since(lastOutbound) >= cfg.runtime.outboundInterval && testActive.CompareAndSwap(false, true) {
 			lastOutbound = time.Now()
 			testWG.Add(1)

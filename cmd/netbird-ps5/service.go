@@ -92,6 +92,12 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	forwardStats := make(map[string]*forwardCounters)
 	var mgmConnections, signalConnections uint64
 	senderDetached := false
+	connectedNotificationSent := false
+	defer func() {
+		if ctx.Err() != nil && connectedNotificationSent {
+			notifyBestEffort(cfg.notificationsEnabled(), "NetBird disconnected")
+		}
+	}()
 	for ctx.Err() == nil {
 		startCtx, cancel := context.WithTimeout(ctx, startup)
 		log.Printf("service connection attempt=%d timeout=%s", starts+1, startup)
@@ -142,7 +148,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			closeSender()
 			senderDetached = true
 		}
-		restart := monitorService(ctx, client, manager, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections)
+		restart := monitorService(ctx, client, manager, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent)
 		manager.Stop()
 		forwardStats = manager.stats
 		if err := stopClient(client); err != nil {
@@ -162,7 +168,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	return nil
 }
 
-func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64) bool {
+func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool) bool {
 	testCtx, stopTests := context.WithCancel(ctx)
 	var testWG sync.WaitGroup
 	var testActive atomic.Bool
@@ -188,6 +194,9 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 		case <-statusTick.C:
 			status := client.SnapshotStatus()
 			mgm, signal := status.ManagementState.Connected, status.SignalState.Connected
+			if mgm && signal && !*connectedNotificationSent {
+				*connectedNotificationSent = notifyConnected(cfg.notificationsEnabled(), status.LocalPeerState.IP)
+			}
 			if mgm != wasMgm || signal != wasSignal {
 				log.Printf("service connection state: management=%t signalling=%t assigned_ip=%s peers=%d relays=%d", mgm, signal, status.LocalPeerState.IP, len(status.Peers), len(status.Relays))
 			}

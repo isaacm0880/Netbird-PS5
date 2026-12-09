@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 #include <sys/mman.h>
 
@@ -121,6 +122,9 @@ image_check(const uint8_t *image, size_t size) {
 
 int
 goload_run(const uint8_t *image, size_t size, char *const argv[], char *const envp[]) {
+  struct timespec load_started = {0}, stage_time = {0};
+  (void)clock_gettime(CLOCK_MONOTONIC, &load_started);
+  report_log("goload: stage=image_check begin bytes=%zu", size);
   const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)image;
   const Elf64_Phdr *phdr = (const Elf64_Phdr *)(image + ehdr->e_phoff);
   const Elf64_Dyn *dyn = 0;
@@ -192,6 +196,10 @@ goload_run(const uint8_t *image, size_t size, char *const argv[], char *const en
     }
     *(uintptr_t *)(bias + rela[i].r_offset) = bias + rela[i].r_addend;
   }
+  (void)clock_gettime(CLOCK_MONOTONIC, &stage_time);
+  unsigned long long copy_ms = ((unsigned long long)(stage_time.tv_sec - load_started.tv_sec) * 1000ULL) +
+                               (unsigned long long)(stage_time.tv_nsec / 1000000) - (unsigned long long)(load_started.tv_nsec / 1000000);
+  report_log("goload: stage=copy_relocate complete elapsed_ms=%llu relocations=%zu", copy_ms, relasz / sizeof(Elf64_Rela));
 
   /* Segments are 4 KiB aligned but the PS5 uses 16 KiB pages, so protection
    * is applied to whole pages: executable ones become R+X, the rest stays
@@ -284,6 +292,11 @@ goload_run(const uint8_t *image, size_t size, char *const argv[], char *const en
   if (free_end > free_start) {
     madvise((void *)free_start, free_end - free_start, MADV_FREE);
   }
+
+  (void)clock_gettime(CLOCK_MONOTONIC, &stage_time);
+  unsigned long long entry_ms = ((unsigned long long)(stage_time.tv_sec - load_started.tv_sec) * 1000ULL) +
+                                (unsigned long long)(stage_time.tv_nsec / 1000000) - (unsigned long long)(load_started.tv_nsec / 1000000);
+  report_log("goload: stage=go_entry elapsed_ms=%llu", entry_ms);
 
   goload_enter(entry, sp, sp);
 }

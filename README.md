@@ -54,7 +54,7 @@ NetBird's [embedded client](https://github.com/netbirdio/netbird/tree/main/clien
 
 ## Status
 
-The patched Go 1.27.1 toolchain and PS5 Payload SDK v0.43 ran on firmware 13.60. The 20-iteration probe passed six consecutive hardware executions: 120/120 TCP round trips and 162/162 total tests. The client used scheduling class 3/767, verified TLS roots, registered with NetBird Cloud and appeared in the dashboard. It reached direct peers and completed 60-second diagnostic sessions with clean application shutdown. Repeated launches retained the same identity and NetBird IP. The known-working probe, first client ELF and latest hardware-validated client ELF are preserved as `out/netbird-probe-m0-working.elf`, `out/netbird-ps5-first-hardware.elf` and `out/netbird-ps5-hardware-working.elf` respectively. See [architecture and test notes](docs/ARCHITECTURE.md).
+The patched Go 1.27.1 toolchain and PS5 Payload SDK v0.43 ran on firmware 13.60. The 20-iteration probe passed six consecutive hardware executions: 120/120 TCP round trips and 162/162 total tests. The client used scheduling class 3/767, verified TLS roots, registered with NetBird Cloud and appeared in the dashboard. It reached direct peers and completed 60-second diagnostic sessions with clean application shutdown. Repeated launches retained the same identity and NetBird IP. The persistent service later passed startup, duplicate rejection and termination tests. Hardware-validated binaries are preserved locally as `out/netbird-probe-m0-working.elf`, `out/netbird-ps5-first-hardware.elf`, `out/netbird-ps5-hardware-working.elf` and `out/netbird-ps5-service-hardware-working.elf`. See [architecture and test notes](docs/ARCHITECTURE.md).
 
 
 ## Experimental NetBird payload
@@ -65,18 +65,23 @@ WireGuard/netstack mode and safe scheduling. Existing configurations keep the
 bounded 60-second diagnostic mode. Explicit `"mode":"service"` enables a
 persistent service with reconnect monitoring. The new native process lock,
 service mode, TCP forwarding and application traffic tests have passed host
-tests and cross-compilation; **they have not yet run on PS5 hardware**. See
+tests and cross-compilation. Persistent service, identity reuse, WireGuard,
+resource logs, duplicate rejection and clean termination were also confirmed
+on PS5 with `8e4384b`. TCP forwarding and application traffic through the
+tunnel have not yet been tested on PS5. See
 [architecture and test notes](docs/ARCHITECTURE.md) for configuration and
 manual tests.
 
-**Service startup regression under investigation:** the 2026-12-09 service
+**Resolved startup regression:** the 2026-12-09 service
 ELF built from `4b5d2e3` acquired a native lock on hardware but failed before
 its first application log line. The updated diagnostic ELF reports startup
 stages, errors, numeric errno where available, and process lifecycle events
 to the launcher log and ELF sender. It keeps the sender attached until the
-service is active. The cause and Payload Manager termination behavior still
-require a hardware retest. The `103be18` hardware-validated backup remains in
-`out/netbird-ps5-hardware-working.elf`.
+service is active. Hardware testing confirmed startup, Payload Manager
+termination, SIGTERM cancellation and lock release. The exact earlier failing
+operation was not isolated. The `8e4384b` ELF is preserved locally as
+`out/netbird-ps5-service-hardware-working.elf`; the next build's sender EOF,
+timing and notification changes await hardware validation.
 
 Create a local configuration from `cmd/netbird-ps5/config.example.json` and
 upload it to `/data/netbird/config.json` with mode `0600`. Keep the existing CA
@@ -92,4 +97,4 @@ listen on the NetBird userspace interface and forward only to a specified
 loopback or assigned private PS5 address. NetBird access policies remain in
 force. System DNS, host routing, NanoDNS and the kernel network stack are not
 modified. A PS5 hardware test is required before treating forwarding or
-persistent operation as verified.
+application traffic as verified.
