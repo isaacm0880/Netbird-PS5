@@ -17,6 +17,10 @@ void report_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Like report_log, but marks a startup failure. */
 void report_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
-/* Points stderr at the launcher log, so that whatever the Go runtime prints
- * if it dies before the daemon has opened its own log ends up there. */
-void report_capture_stderr(void);
+/* Keep a separate descriptor to the payload sender, then point stdout at the
+ * launcher log. Go can report through the saved descriptor without EPIPE on
+ * standard fd 1 killing the process. */
+int report_prepare_sender(int *sender_fd);
+
+/* Point stderr at the launcher log; fail before entering Go if unavailable. */
+int report_capture_stderr(void);

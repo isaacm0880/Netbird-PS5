@@ -46,6 +46,9 @@ func disarmWatchdog() {
 	}
 	if _, err := syscall.Write(fd, []byte{1}); err != nil {
 		log.Printf("watchdog disarm failed: %v", err)
+		startupReport("watchdog disarm failed fd=%d error=%v", fd, err)
+	} else {
+		startupReport("watchdog disarmed fd=%d", fd)
 	}
 	_ = syscall.Close(fd)
 	_ = os.Unsetenv("PS5_WATCHDOG_FD")
@@ -88,11 +91,18 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	var starts, restarts uint64
 	forwardStats := make(map[string]*forwardCounters)
 	var mgmConnections, signalConnections uint64
+	senderDetached := false
 	for ctx.Err() == nil {
 		startCtx, cancel := context.WithTimeout(ctx, startup)
 		log.Printf("service connection attempt=%d timeout=%s", starts+1, startup)
+		startupReport("stage=client_start begin attempt=%d timeout=%s", starts+1, startup)
 		err := client.Start(startCtx)
 		cancel()
+		if err != nil {
+			startupReport("stage=client_start failed attempt=%d error=%v", starts+1, err)
+		} else {
+			startupReport("stage=client_start complete attempt=%d", starts+1)
+		}
 		if firstAttempt {
 			disarmWatchdog()
 			firstAttempt = false
@@ -112,6 +122,11 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			backoff = nextBackoff(backoff, cfg.runtime.reconnectMax)
 			continue
 		}
+		if ctx.Err() != nil {
+			startupReport("shutdown during startup; stopping client without starting listeners")
+			_ = stopClient(client)
+			return nil
+		}
 		backoff = cfg.runtime.reconnectInitial
 		manager := newForwardManager(ctx, cfg, client.ListenTCP)
 		manager.stats = forwardStats
@@ -122,6 +137,11 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			return fmt.Errorf("start overlay listeners: %w", err)
 		}
 		log.Printf("persistent service active: pid=%d starts=%d restarts=%d", os.Getpid(), starts, restarts)
+		startupReport("stage=service_active complete starts=%d", starts)
+		if !senderDetached {
+			closeSender()
+			senderDetached = true
+		}
 		restart := monitorService(ctx, client, manager, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections)
 		manager.Stop()
 		forwardStats = manager.stats
@@ -129,6 +149,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			return fmt.Errorf("stop before reconnect: %w", err)
 		}
 		if !restart || ctx.Err() != nil {
+			startupReport("service stopped pid=%d intentional=%t", os.Getpid(), ctx.Err() != nil)
 			return nil
 		}
 		restarts++

@@ -107,13 +107,17 @@ watchdog_main(void *arg) {
   for (unsigned i = 0; i < GOLOAD_WATCHDOG; i++) {
     char byte;
     if (read(watchdog_read_fd, &byte, 1) == 1) {
+      char msg[96];
+      int n = snprintf(msg, sizeof(msg), "launcher: startup watchdog disarmed pid=%d\n", (int)getpid());
+      write(2, msg, (size_t)n);
       close(watchdog_read_fd);
       return 0;
     }
     sleep(1);
   }
-  static const char msg[] = "launcher: startup watchdog expired, killing the process\n";
-  write(2, msg, sizeof(msg) - 1);
+  char msg[112];
+  int n = snprintf(msg, sizeof(msg), "launcher: startup watchdog expired pid=%d; sending SIGKILL\n", (int)getpid());
+  write(2, msg, (size_t)n);
   kill(getpid(), SIGKILL);
   return 0;
 }
@@ -156,7 +160,10 @@ main(int argc, char **argv) {
   unsigned firmware = kernel_get_fw_version();
   char firmware_env[32];
   char watchdog_env[32] = "";
+  char sender_env[32] = "";
+  char lock_env[32];
   int watchdog_fd = -1;
+  int sender_fd = -1;
   char lock_message[160];
 
   sceKernelSetProcessName(PROCESS_NAME);
@@ -190,7 +197,8 @@ main(int argc, char **argv) {
     return 1;
   }
   report_rotate_if_needed();
-  report_log("%s", lock_message);
+  report_log("%s fd=%d", lock_message, lock_fd);
+  snprintf(lock_env, sizeof(lock_env), "PS5_LOCK_FD=%d", lock_fd);
 
 #ifdef GOLOAD_WATCHDOG
   if (start_watchdog(&watchdog_fd)) {
@@ -198,6 +206,8 @@ main(int argc, char **argv) {
     return 1;
   }
   snprintf(watchdog_env, sizeof(watchdog_env), "PS5_WATCHDOG_FD=%d", watchdog_fd);
+  report_log("launcher: startup watchdog armed pid=%d read_fd=%d write_fd=%d timeout=%d", (int)pid,
+             watchdog_read_fd, watchdog_fd, GOLOAD_WATCHDOG);
 #endif
 
   mkdir("/data/netbird/tmp", 0700);
@@ -210,6 +220,16 @@ main(int argc, char **argv) {
     firmware_env[0] = '\0';
   }
 
+  int sender_err = report_prepare_sender(&sender_fd);
+  if (sender_err) {
+    report_fail("launcher: sender/log setup failed pid=%d errno=%d", (int)pid, -sender_err);
+    if (watchdog_fd >= 0) close(watchdog_fd);
+    close(lock_fd);
+    return 1;
+  }
+  if (sender_fd >= 0) snprintf(sender_env, sizeof(sender_env), "PS5_SENDER_FD=%d", sender_fd);
+  report_log("launcher: stdio prepared pid=%d sender_fd=%d lock_fd=%d", (int)pid, sender_fd, lock_fd);
+
   char *envp[] = {
       "HOME=/data/netbird",
       "TMPDIR=/data/netbird/tmp",
@@ -220,11 +240,15 @@ main(int argc, char **argv) {
       "PS5=1",
       firmware_env,
       watchdog_env,
+      sender_env,
+      lock_env,
       "GOTRACEBACK=all",
       0,
   };
 
   int result = goload_run(go_image, (size_t)(go_image_end - go_image), argv, envp);
+  report_log("launcher: Go image returned pid=%d result=%d; closing lock fd=%d", (int)pid, result, lock_fd);
+  if (sender_fd >= 0) close(sender_fd);
   if (watchdog_fd >= 0) close(watchdog_fd);
   close(lock_fd);
   return result;

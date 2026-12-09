@@ -69,6 +69,15 @@ tests and cross-compilation; **they have not yet run on PS5 hardware**. See
 [architecture and test notes](docs/ARCHITECTURE.md) for configuration and
 manual tests.
 
+**Service startup regression under investigation:** the 2026-12-09 service
+ELF built from `4b5d2e3` acquired a native lock on hardware but failed before
+its first application log line. The updated diagnostic ELF reports startup
+stages, errors, numeric errno where available, and process lifecycle events
+to the launcher log and ELF sender. It keeps the sender attached until the
+service is active. The cause and Payload Manager termination behavior still
+require a hardware retest. The `103be18` hardware-validated backup remains in
+`out/netbird-ps5-hardware-working.elf`.
+
 Create a local configuration from `cmd/netbird-ps5/config.example.json` and
 upload it to `/data/netbird/config.json` with mode `0600`. Keep the existing CA
 bundle at `/data/netbird/ca-certificates.crt`. The payload writes NetBird's peer

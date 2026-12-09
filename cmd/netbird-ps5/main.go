@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,9 @@ type lineRedactor struct {
 	secret  string
 	pending string
 }
+
+var startupSecret string
+var savedSender *os.File
 
 func (w *lineRedactor) Write(p []byte) (int, error) {
 	w.mu.Lock()
@@ -63,36 +67,89 @@ func (w *lineRedactor) redact(value string) string {
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "netbird-ps5: failed; see /data/netbird/netbird-ps5.log and launcher.log")
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			startupReport("failure: %v (errno=%d)", err, errno)
+		} else {
+			startupReport("failure: %v", err)
+		}
+		startupReport("exit: pid=%d code=1", os.Getpid())
+		startupReport("lock lifecycle: process exit releases native lock fd=%s", os.Getenv("PS5_LOCK_FD"))
 		os.Exit(1)
+	}
+	startupReport("exit: pid=%d code=0", os.Getpid())
+	startupReport("lock lifecycle: process exit releases native lock fd=%s", os.Getenv("PS5_LOCK_FD"))
+}
+
+// stderr is captured by the native launcher before Go starts. The saved
+// sender descriptor is separate from stdout/stderr so EPIPE cannot kill Go.
+func startupReport(format string, args ...any) {
+	line := fmt.Sprintf("netbird-ps5: pid=%d %s\n", os.Getpid(), fmt.Sprintf(format, args...))
+	if startupSecret != "" {
+		line = strings.ReplaceAll(line, startupSecret, "[REDACTED]")
+	}
+	_, _ = os.Stderr.WriteString(line)
+	if fd, err := strconv.Atoi(os.Getenv("PS5_SENDER_FD")); err == nil && fd >= 3 {
+		_, _ = syscall.Write(fd, []byte(line))
 	}
 }
 
+func senderWriter() *os.File {
+	fd, err := strconv.Atoi(os.Getenv("PS5_SENDER_FD"))
+	if err != nil || fd < 3 {
+		return nil
+	}
+	savedSender = os.NewFile(uintptr(fd), "payload-sender")
+	return savedSender
+}
+
+func closeSender() {
+	if fd, err := strconv.Atoi(os.Getenv("PS5_SENDER_FD")); err == nil && fd >= 3 {
+		startupReport("sender detach: closing fd=%d after successful startup", fd)
+		if savedSender != nil {
+			_ = savedSender.Close()
+		} else {
+			_ = syscall.Close(fd)
+		}
+		_ = os.Unsetenv("PS5_SENDER_FD")
+	}
+	_ = os.Stdin.Close()
+}
+
 func run() (runErr error) {
+	startupReport("stage=data_directory begin")
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return fmt.Errorf("create data directory: %w", err)
 	}
+	startupReport("stage=data_directory complete")
+	if fd, err := strconv.Atoi(os.Getenv("PS5_LOCK_FD")); err == nil && fd >= 3 {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err != nil {
+			return fmt.Errorf("native lock descriptor fd=%d unavailable: %w", fd, err)
+		}
+		startupReport("stage=native_lock verified fd=%d", fd)
+	}
+	startupReport("stage=config_load begin")
 	cfg, startup, diagnostic, err := loadConfig(dataDir + "/config.json")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
-		return err
+		return fmt.Errorf("load configuration: %w", err)
 	}
+	startupReport("stage=config_load complete mode=%s", cfg.Mode)
+	startupSecret = cfg.SetupKey
+	startupReport("stage=log_open begin")
 	f, err := openRotatingLog(dataDir+"/netbird-ps5.log", cfg.LogMaxBytes, cfg.LogBackups)
 	if err != nil {
 		return fmt.Errorf("open log: %w", err)
 	}
+	startupReport("stage=log_open complete")
 	defer f.Close()
-	var sender io.Writer = os.Stdout
-	if cfg.Mode == "service" {
-		if err := detachSender(); err != nil {
-			return fmt.Errorf("detach service from payload sender: %w", err)
-		}
-		sender = nil
-	}
+	var sender io.Writer = senderWriter()
+	startupReport("stage=logging_initialize begin sender_attached=%t", sender != nil)
 	redactor := &lineRedactor{dst: bestEffortTee{file: f, sender: sender}, secret: cfg.SetupKey}
 	defer redactor.Flush()
 	log.SetOutput(redactor)
 	log.SetFlags(log.LstdFlags | log.LUTC)
+	startupReport("stage=logging_initialize complete")
 	log.Printf("Go %s %s/%s initialized; pid=%d GOMAXPROCS=%d", runtime.Version(), runtime.GOOS, runtime.GOARCH, os.Getpid(), runtime.GOMAXPROCS(0))
 	defer func() {
 		if runErr != nil {
@@ -101,6 +158,7 @@ func run() (runErr error) {
 	}()
 	log.Printf("configuration loaded: pid=%d mode=%s management=%s hostname=%s log_level=%s startup=%s diagnostic=%s", os.Getpid(), cfg.Mode, cfg.ManagementURL, cfg.Hostname, cfg.LogLevel, startup, diagnostic)
 	log.Printf("startup stage: verifying TLS roots")
+	startupReport("stage=tls_roots begin")
 	if err := os.Setenv("SSL_CERT_FILE", caPath); err != nil {
 		return fmt.Errorf("set TLS certificate path: %w", err)
 	}
@@ -117,6 +175,7 @@ func run() (runErr error) {
 		return fmt.Errorf("load TLS certificates from %s: %v", caPath, err)
 	}
 	log.Printf("TLS certificate pool loaded from %s (%d subjects)", caPath, len(roots.Subjects()))
+	startupReport("stage=tls_roots complete subjects=%d", len(roots.Subjects()))
 	if err := os.Setenv("NB_USE_NETSTACK_MODE", "true"); err != nil {
 		return err
 	}
@@ -136,6 +195,7 @@ func run() (runErr error) {
 	}
 
 	log.Printf("startup stage: initializing embedded client")
+	startupReport("stage=embed_new begin")
 	client, err := embed.New(embed.Options{
 		DeviceName: cfg.Hostname, SetupKey: cfg.SetupKey, PrivateKey: privateKey, ManagementURL: cfg.ManagementURL,
 		ConfigPath: dataDir + "/peer.json", StatePath: dataDir + "/state.json",
@@ -147,8 +207,21 @@ func run() (runErr error) {
 		return fmt.Errorf("initialize embedded client: %w", err)
 	}
 	log.Printf("embedded client initialized; identity and state paths configured")
-	ctx, stopSignal := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stopSignal()
+	startupReport("stage=embed_new complete")
+	startupReport("stage=signal_setup begin")
+	ctx, stopSignal := context.WithCancel(context.Background())
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer func() { signal.Stop(signals); stopSignal() }()
+	go func() {
+		select {
+		case sig := <-signals:
+			startupReport("signal: received=%s; cancelling service and reconnect loops", sig)
+			stopSignal()
+		case <-ctx.Done():
+		}
+	}()
+	startupReport("stage=signal_setup complete")
 	if cfg.Mode == "service" {
 		return runService(ctx, client, cfg, startup)
 	}

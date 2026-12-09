@@ -255,14 +255,22 @@ goload_run(const uint8_t *image, size_t size, char *const argv[], char *const en
           base + (max_vaddr - min_vaddr), (unsigned long)(bias + ehdr->e_entry), stack, stack + GO_STACK_SIZE, argc);
   dbg_install((uintptr_t)base, min_vaddr);
   fflush(stderr);
-  report_capture_stderr();
+  int capture_err = report_capture_stderr();
+  if (capture_err) {
+    report_fail("goload: could not capture Go stderr (errno %d); refusing to enter Go", -capture_err);
+    return -1;
+  }
 #else
   /* From here on nothing is printed by the launcher. If the Go runtime dies
    * before the daemon has opened its own log, its message lands in the
    * launcher log instead of being lost with the sender's connection. */
   report_log("launcher: starting the Go program");
   fflush(stderr);
-  report_capture_stderr();
+  int capture_err = report_capture_stderr();
+  if (capture_err) {
+    report_fail("goload: could not capture Go stderr (errno %d); refusing to enter Go", -capture_err);
+    return -1;
+  }
 #endif
 
   fflush(stdout);

@@ -88,6 +88,48 @@ func TestLoadConfigReusesStoredIdentityWithoutSetupKey(t *testing.T) {
 	}
 }
 
+func TestServiceConfigReusesStoredIdentity(t *testing.T) {
+	dir := t.TempDir()
+	key, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "peer.json"), []byte(`{"PrivateKey":"`+key.String()+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"mode":"service","hostname":"PS5"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _, err := loadConfig(path)
+	if err != nil || cfg.Mode != "service" || cfg.SetupKey != "" {
+		t.Fatalf("service identity: %+v %v", cfg, err)
+	}
+	if got, err := existingPrivateKey(filepath.Join(dir, "peer.json")); err != nil || got != key.String() {
+		t.Fatalf("identity changed: %v", err)
+	}
+}
+
+func TestRotatingLogRejectsUnsafeExistingPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "netbird.log")
+	if err := os.WriteFile(path, []byte("older logs\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openRotatingLog(path, 1024, 2); err == nil || !strings.Contains(err.Error(), "owner-only") {
+		t.Fatalf("unsafe log was accepted: %v", err)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openRotatingLog(path, 1024, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLoadConfigRejectsMalformedStoredIdentity(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")

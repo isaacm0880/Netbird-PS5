@@ -191,23 +191,29 @@ the payload fails closed. A duplicate exits without signalling or changing the
 owner, and prints the owner's PID when it has been recorded. The PID is only
 informational; the advisory lock controls exclusion. The lock file is never
 unlinked, so process termination and reboot release the kernel lock without
-creating a stale-file race. The descriptor has `FD_CLOEXEC` and closes at
-process exit. Host tests cover simultaneous launches, duplicate rejection,
+creating a stale-file race. The descriptor has `FD_CLOEXEC`, remains open
+across the direct Go image jump, and closes at process exit. Go checks that
+the native lock descriptor still exists before loading configuration. Host tests cover simultaneous launches, duplicate rejection,
 normal release and stale PID recovery. The syscall and filesystem check must
 still be confirmed on the PS5 itself. Older backup ELFs predate the lock;
 do not launch one alongside this service.
 
-The launcher sets its process name to `netbird-ps5.elf`, which should identify
-it in Payload Manager. Whether Payload Manager's active process list and
-termination UI report and stop it correctly needs a manual console test.
+The launcher sets its process name to `netbird-ps5.elf`. Payload Manager showed
+two failed launch PIDs and appeared to show them again after termination on
+2026-12-09. Whether those are surviving processes, stale UI entries or new
+launches is unresolved. Compare the PID and timestamp of each launcher start
+line after termination. The watchdog cannot relaunch: it only disarms or sends
+SIGKILL to its own PID on expiry.
 SIGINT and SIGTERM request graceful shutdown. A forced termination closes the
 process lock via the kernel.
 
 ### Service lifecycle and diagnostics
 
 Omitting `mode` retains the existing bounded `diagnostic` session. Explicit
-`"mode":"service"` runs until signalled or terminated. Service mode redirects
-stdout away from the ELF sender and closes stdin after configuration is loaded;
+`"mode":"service"` runs until signalled or terminated. The launcher saves the
+sender on a dedicated descriptor while redirecting Go stdout and stderr to
+the launcher log. Service mode closes the sender and stdin only after the
+embedded client and listeners start successfully;
 application and upstream logs continue in a rotating file. The launcher
 captures Go stderr and panic traces in `/data/netbird/launcher.log`. Its
 240-second native watchdog now protects only initial startup: Go disarms it
@@ -230,6 +236,36 @@ at `log_max_bytes` and retains `log_backups` files. The launcher log is
 truncated when it exceeds 1 MiB during a running service; its most recent
 panic trace can be lost after that truncation, so retrieve crash logs soon.
 The fixed scheduling class 3/767 and GOMAXPROCS=4 remain in effect.
+
+### 2026-12-09 service startup regression
+
+The hardware-validated `103be18` client connected using an existing identity.
+The `d4fdfc3`/`4b5d2e3` service build acquired its lock twice in two separate
+launches, mapped Go, then printed only `netbird-ps5: failed`; neither launch
+added an application log line or appeared online. The generic message came
+from `cmd/netbird-ps5/main.go:main` after `run` returned an error. That error
+path discarded the cause. New operations before the first application log
+included rotating log open, permission change, and immediate sender detachment
+through `/dev/null` and `dup2`. Hardware evidence cannot identify which
+failed. The first launch may have exited before the second acquired its lock
+69 seconds later. Each launch passed an independent-open lock check, so this
+does not by itself show broken PS5 `flock`.
+
+The diagnostic build writes PID-tagged checkpoints to the sender and native
+launcher log before and after data directory, lock descriptor check,
+configuration, log open, logging setup, TLS, embedded client setup, signal
+setup, and NetBird start. Failures include the actual error and numeric errno
+when available. It no longer needs `/dev/null` to detach; it also avoids
+changing permissions on an already open application log and rejects unsafe
+existing permissions. The specific hardware cause remains unconfirmed until
+the new ELF is run. SIGINT/SIGTERM are logged and cancel reconnect loops.
+The launcher duplicates only sender stdout, then uses `dup2` on descriptors
+1 and 2; Go closes only the saved sender descriptor and stdin after startup.
+The lock descriptor is never passed to `dup2` or closed during detachment.
+SIGKILL cannot be caught. Native `goload_enter` jumps to Go without returning,
+and patched Go `runtime.exit` uses process-wide `SYS_exit`; a normal Go exit
+ends the native watchdog thread and releases the lock. Hardware testing must
+confirm the PS5 kernel and Payload Manager follow that lifecycle.
 
 ### TCP forwarding and application tests
 
@@ -312,6 +348,33 @@ curl --ftp-create-dirs -T cmd/netbird-ps5/config.local.json "ftp://$PS5_LAN_IP:$
 curl -Q 'SITE CHMOD 600 /data/netbird/config.json' "ftp://$PS5_LAN_IP:$FTP_PORT/"
 nc -N $PS5_LAN_IP 9021 < out/netbird-ps5.elf
 ```
+
+Before forwarding tests, validate this diagnostic build with the existing
+`"mode":"service"` configuration and no forwarding rules. On CachyOS Fish,
+use the console's FTP service port for log retrieval (do not upload a fresh
+configuration or identity):
+
+```fish
+set -l PS5_LAN_IP 192.168.0.212
+set -l FTP_PORT REPLACE_WITH_CONSOLE_FTP_PORT
+nc -N $PS5_LAN_IP 9021 < out/netbird-ps5.elf
+curl --fail "ftp://$PS5_LAN_IP:$FTP_PORT//data/netbird/launcher.log" -o /tmp/netbird-launcher.log
+curl --fail "ftp://$PS5_LAN_IP:$FTP_PORT//data/netbird/netbird-ps5.log" -o /tmp/netbird-app.log
+tail -n 80 /tmp/netbird-launcher.log
+tail -n 80 /tmp/netbird-app.log
+```
+
+First confirm `stage=service_active complete` and a fresh app log entry. Then
+send the ELF a second time while the first PID remains active: the second
+launch must report `NetBird is already running (PID: …)` without mapping Go.
+After terminating the first PID in Payload Manager, retrieve `launcher.log`
+again and compare `launcher: starting` PIDs and timestamps. If a new start
+line appears, an external component relaunched it; if none appears but the
+same PID remains listed, test whether it is actually alive with a duplicate
+launch. A rejected duplicate means the original lock is still held. An
+acquired lock means the prior process exited or lost its lock. Record the
+exact stage, error, errno, PID and lock FD if startup fails. Do not run the
+older backup ELF concurrently because it predates locking.
 
 1. **Identity:** launch with the existing `peer.json`/`state.json`, compare the
    dashboard peer ID and assigned IP, and leave the setup key empty if already

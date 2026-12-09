@@ -1,6 +1,7 @@
 /* The launcher's log and its way of telling the user that a start failed. */
 
 #include <fcntl.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -82,18 +83,47 @@ report_fail(const char *fmt, ...) {
   va_end(ap);
   fprintf(stderr, "%s\n", line);
   log_line(line);
-
-
 }
 
-void
+int
+report_prepare_sender(int *sender_fd) {
+  int saved = dup(1);
+  if (saved < 0) saved = dup(2);
+  if (saved < 0) return -errno;
+  int fd = log_open();
+  if (fd < 0) {
+    int err = errno;
+    if (saved >= 0) close(saved);
+    return -err;
+  }
+  fflush(stdout);
+  if (dup2(fd, 1) < 0) {
+    int err = errno;
+    close(fd);
+    if (saved >= 0) close(saved);
+    return -err;
+  }
+  close(fd);
+  if (saved >= 0) {
+    fcntl(saved, F_SETFD, FD_CLOEXEC);
+  }
+  *sender_fd = saved;
+  return 0;
+}
+
+int
 report_capture_stderr(void) {
   int fd = log_open();
 
   if (fd < 0) {
-    return;
+    return -errno;
   }
   fflush(stderr);
-  dup2(fd, 2);
+  if (dup2(fd, 2) < 0) {
+    int err = errno;
+    close(fd);
+    return -err;
+  }
   close(fd);
+  return 0;
 }

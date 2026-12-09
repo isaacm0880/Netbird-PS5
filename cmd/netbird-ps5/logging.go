@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"sync"
-	"syscall"
 )
 
 type rotatingLog struct {
@@ -23,14 +22,14 @@ func openRotatingLog(path string, max int64, backups int) (*rotatingLog, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := f.Chmod(0600); err != nil {
-		f.Close()
-		return nil, err
-	}
 	st, err := f.Stat()
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	if st.Mode().Perm()&0077 != 0 {
+		f.Close()
+		return nil, fmt.Errorf("log file %s has permissions %04o; expected owner-only access", path, st.Mode().Perm())
 	}
 	return &rotatingLog{path: path, file: f, size: st.Size(), max: max, backups: backups}, nil
 }
@@ -115,16 +114,4 @@ func (w bestEffortTee) Write(p []byte) (int, error) {
 		_, _ = w.sender.Write(p)
 	}
 	return n, err
-}
-
-func detachSender() error {
-	null, err := os.OpenFile("/dev/null", os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	defer null.Close()
-	if err := syscall.Dup2(int(null.Fd()), 1); err != nil {
-		return err
-	}
-	return os.Stdin.Close()
 }
