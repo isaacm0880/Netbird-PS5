@@ -188,6 +188,9 @@ func run() (runErr error) {
 	log.Printf("configuration loaded: pid=%d mode=%s management=%s hostname=%s log_level=%s startup=%s diagnostic=%s", os.Getpid(), cfg.Mode, cfg.ManagementURL, cfg.Hostname, cfg.LogLevel, startup, diagnostic)
 	log.Printf("startup stage: verifying TLS roots")
 	startupReport("stage=tls_roots begin")
+	if err := provisionCABundle(caPath); err != nil {
+		return fmt.Errorf("provision TLS roots: %w", err)
+	}
 	if err := os.Setenv("SSL_CERT_FILE", caPath); err != nil {
 		return fmt.Errorf("set TLS certificate path: %w", err)
 	}
