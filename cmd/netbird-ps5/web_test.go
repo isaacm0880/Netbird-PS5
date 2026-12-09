@@ -113,6 +113,18 @@ func TestWebTokenRejectsSymlinkAndWeakPermissions(t *testing.T) {
 	}
 }
 
+func TestLimitedWebConnectionReleasesOnce(t *testing.T) {
+	left,right:=net.Pipe()
+	defer right.Close()
+	owner:=&limitListener{sem:make(chan struct{},1)}
+	owner.sem<-struct{}{}
+	owner.active.Store(1)
+	c:=&limitConn{Conn:left,owner:owner}
+	_ = c.Close()
+	_ = c.Close()
+	if owner.active.Load()!=0 || len(owner.sem)!=0 { t.Fatal("web connection slot leaked or released twice") }
+}
+
 func TestWebLogTailFiltersSecrets(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	body := "2026/12/09 22:00:00 resource stats: pid=1 uptime=3s\n2026/12/09 22:00:00 setup_key=SECRET\n2026/12/09 22:00:00 peer private key SECRET\n"

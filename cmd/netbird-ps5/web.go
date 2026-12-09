@@ -89,12 +89,12 @@ type limitConn struct {
 	net.Conn
 	owner *limitListener
 	once  sync.Once
+	closeErr error
 }
 
 func (c *limitConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(func() { <-c.owner.sem; c.owner.active.Add(-1) })
-	return err
+	c.once.Do(func() { c.closeErr = c.Conn.Close(); <-c.owner.sem; c.owner.active.Add(-1) })
+	return c.closeErr
 }
 
 func (l *limitListener) Accept() (net.Conn, error) {

@@ -455,7 +455,7 @@ func applyWebConfig(manager *forwardManager, next config, path string, configHas
 }
 
 func writeAtomicConfig(path string, data []byte) error {
-	st, err := os.Stat(path)
+	st, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}

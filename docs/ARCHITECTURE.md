@@ -12,7 +12,7 @@ NetBird management/signaling + WireGuard userspace
 PS5 ELF process (patched Go runtime)
        |-- explicitly allowed inbound TCP/UDP relays --> 127.0.0.1:PS5-service
        |-- selected outbound local forwards ---------> permitted NetBird peer
-       |-- local status API / logs
+       |-- optional authenticated overlay status page / safe logs
 ```
 
 The console's native networking stack and its default routes remain unchanged. Inbound TCP/UDP are separate workstreams; do not assume nblink provides either inbound transport or generic UDP forwarding.

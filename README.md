@@ -1,6 +1,6 @@
 # NetBird for PS5
 
-Experimental, unofficial NetBird connectivity for **jailbroken PlayStation 5** consoles. On firmware 13.60 the embedded client has authenticated and registered with NetBird Cloud, connected to management, signalling and WebSocket relays, discovered peers, established direct WireGuard handshakes, and completed 60-second diagnostic sessions. Application traffic through the tunnel remains unverified.
+Experimental, unofficial NetBird connectivity for **jailbroken PlayStation 5** consoles. On firmware 13.60 the embedded client has authenticated and registered with NetBird Cloud, connected to management, signalling and WebSocket relays, discovered peers, established direct WireGuard handshakes, and completed 60-second diagnostic sessions. Inbound and outbound TCP traffic, web interfaces, remote access and a 100 MiB verified echo transfer have worked on hardware. UDP forwarding and the new overlay web interface have only host-side validation.
 
 This is not affiliated with Sony or NetBird. Do not run unreviewed privileged payloads on a console.
 
@@ -15,7 +15,7 @@ This is **not intended to be a system-wide VPN**. Games, PSN and system applicat
 - [x] **M0: Platform probe.** A minimal PS5 ELF has initialized the patched Go runtime on hardware and exited. Networking validation continues with the updated probe.
 - [x] **M1: NetBird startup.** The embedded client registered, connected and completed diagnostic sessions on hardware without CGO or a TUN.
 - [x] **M2: Enrollment and persistence.** Peer identity and assigned NetBird IP survived multiple launches.
-- [ ] **M3: Inbound TCP forwarding.** Make an explicitly allowlisted PS5 TCP service accessible over the overlay; validate access policy, isolation and cleanup.
+- [ ] **M3: Inbound TCP forwarding.** Explicit forwards reached PS5 web services on hardware; ACL denial and extended cleanup still need validation.
 - [ ] **M4: UDP and outbound forwards.** Add Remote Play/streaming UDP forwarding and local PS5-to-peer services.
 - [ ] **M5: User experience.** Local web status/configuration page, optional home-screen shortcut and reproducible signed releases.
 
@@ -132,3 +132,5 @@ The optional [overlay web interface](docs/WEB_INTERFACE.md) is disabled by
 default. When enabled, it requires a random owner-only token and a NetBird
 ACL. It displays status and safe diagnostics and can validate and apply TCP
 forward and notification changes. It remains untested on PS5 hardware.
+See [the next hardware test plan](docs/HARDWARE_VALIDATION_NEXT.md) for exact
+manual commands and checks.
