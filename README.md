@@ -113,3 +113,6 @@ ACL denial behavior and sustained 100 MiB echo traffic still need testing.
 
 See the [application traffic test plan](docs/APPLICATION_TRAFFIC_TESTS.md) for
 explicit echo, web manager, outbound, integrity and ACL checks.
+The [automatic forwarding investigation](docs/AUTOMATIC_FORWARDING.md)
+explains why catch-all same-port forwarding needs upstream netstack changes;
+manual forwarding stays the supported mode.

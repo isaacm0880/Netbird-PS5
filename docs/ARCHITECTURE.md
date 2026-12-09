@@ -371,6 +371,10 @@ ends the native watchdog thread and releases the lock. Hardware testing of
 
 ### TCP forwarding and application tests
 
+[Automatic same-port forwarding feasibility](AUTOMATIC_FORWARDING.md) is
+documented separately. The pinned embed/netstack API requires exact-port
+listeners; no automatic catch-all mode is implemented.
+
 A configured `tcp_forwards` entry opens a `client/embed.ListenTCP` listener on
 the NetBird netstack address. It does not open a listener on the physical LAN.
 The local destination must be loopback or an exact private IP currently
