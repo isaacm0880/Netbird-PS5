@@ -1,3 +1,6 @@
 [submodule "upstream/ps5-tailscale"]
 	path = upstream/ps5-tailscale
 	url = https://github.com/holdmysocks/ps5-tailscale.git
+[submodule "upstream/netbird"]
+	path = upstream/netbird
+	url = https://github.com/netbirdio/netbird.git
