@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,12 +21,52 @@ const dataDir = "/data/netbird"
 const caPath = dataDir + "/ca-certificates.crt"
 
 type config struct {
-	ManagementURL      string `json:"management_url"`
-	SetupKey           string `json:"setup_key"`
-	Hostname           string `json:"hostname"`
-	LogLevel           string `json:"log_level"`
-	StartupTimeout     string `json:"startup_timeout"`
-	DiagnosticDuration string `json:"diagnostic_duration"`
+	ManagementURL         string             `json:"management_url"`
+	SetupKey              string             `json:"setup_key"`
+	Hostname              string             `json:"hostname"`
+	LogLevel              string             `json:"log_level"`
+	Mode                  string             `json:"mode"`
+	StartupTimeout        string             `json:"startup_timeout"`
+	DiagnosticDuration    string             `json:"diagnostic_duration"`
+	TCPForwards           []forwardConfig    `json:"tcp_forwards"`
+	Echo                  echoConfig         `json:"echo"`
+	OutboundTest          outboundTestConfig `json:"outbound_test"`
+	GlobalConnectionLimit int                `json:"global_connection_limit"`
+	ConnectTimeout        string             `json:"connect_timeout"`
+	IdleTimeout           string             `json:"idle_timeout"`
+	ReconnectInitial      string             `json:"reconnect_initial"`
+	ReconnectMax          string             `json:"reconnect_max"`
+	ReconnectAfter        string             `json:"reconnect_after"`
+	ResourceInterval      string             `json:"resource_interval"`
+	LogMaxBytes           int64              `json:"log_max_bytes"`
+	LogBackups            int                `json:"log_backups"`
+	runtime               runtimeOptions
+}
+
+type forwardConfig struct {
+	Name           string `json:"name"`
+	NetbirdPort    int    `json:"netbird_port"`
+	LocalAddress   string `json:"local_address"`
+	MaxConnections int    `json:"max_connections"`
+}
+
+type echoConfig struct {
+	Enabled        bool `json:"enabled"`
+	Port           int  `json:"port"`
+	MaxConnections int  `json:"max_connections"`
+}
+
+type outboundTestConfig struct {
+	Enabled  bool   `json:"enabled"`
+	Address  string `json:"address"`
+	Bytes    int    `json:"bytes"`
+	Interval string `json:"interval"`
+}
+
+type runtimeOptions struct {
+	connectTimeout, idleTimeout                    time.Duration
+	reconnectInitial, reconnectMax, reconnectAfter time.Duration
+	resourceInterval, outboundInterval             time.Duration
 }
 
 func loadConfig(path string) (config, time.Duration, time.Duration, error) {
@@ -73,6 +116,12 @@ func loadConfig(path string) (config, time.Duration, time.Duration, error) {
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"
 	}
+	if cfg.Mode == "" {
+		cfg.Mode = "diagnostic"
+	}
+	if cfg.Mode != "diagnostic" && cfg.Mode != "service" {
+		return cfg, 0, 0, errors.New("mode must be diagnostic or service")
+	}
 	if cfg.StartupTimeout == "" {
 		cfg.StartupTimeout = "90s"
 	}
@@ -87,7 +136,173 @@ func loadConfig(path string) (config, time.Duration, time.Duration, error) {
 	if err != nil || diagnostic <= 0 || diagnostic > 90*time.Second {
 		return cfg, 0, 0, errors.New("diagnostic_duration must be between 1ns and 90s")
 	}
+	if err := cfg.validateRuntime(); err != nil {
+		return cfg, 0, 0, err
+	}
 	return cfg, startup, diagnostic, nil
+}
+
+func durationOption(value *string, fallback string, min, max time.Duration) (time.Duration, error) {
+	if *value == "" {
+		*value = fallback
+	}
+	d, err := time.ParseDuration(*value)
+	if err != nil || d < min || d > max {
+		return 0, fmt.Errorf("duration %q must be between %s and %s", *value, min, max)
+	}
+	return d, nil
+}
+
+func validPort(port int) bool { return port >= 1 && port <= 65535 }
+
+func validateLocalAddress(address string) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("local_address must be an IP and port: %w", err)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return errors.New("local_address must contain a specific IP")
+	}
+	parsedPort, err := strconv.Atoi(port)
+	if err != nil || !validPort(parsedPort) {
+		return errors.New("local_address needs a valid numeric TCP port")
+	}
+	if ip.IsLoopback() {
+		return nil
+	}
+	if !ip.IsPrivate() {
+		return errors.New("local_address must be loopback or an assigned private PS5 address")
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return fmt.Errorf("check PS5 interface addresses: %w", err)
+	}
+	for _, addr := range addrs {
+		if netAddr, ok := addr.(*net.IPNet); ok {
+			if assigned, ok := netip.AddrFromSlice(netAddr.IP); ok && assigned.Unmap() == ip.Unmap() {
+				return nil
+			}
+		}
+	}
+	return errors.New("local_address is not assigned to this console")
+}
+
+func (cfg *config) validateRuntime() error {
+	var err error
+	if cfg.GlobalConnectionLimit == 0 {
+		cfg.GlobalConnectionLimit = 32
+	}
+	if cfg.GlobalConnectionLimit < 1 || cfg.GlobalConnectionLimit > 256 {
+		return errors.New("global_connection_limit must be 1..256")
+	}
+	if cfg.LogMaxBytes == 0 {
+		cfg.LogMaxBytes = 1 << 20
+	}
+	if cfg.LogMaxBytes < 64<<10 || cfg.LogMaxBytes > 32<<20 {
+		return errors.New("log_max_bytes must be between 65536 and 33554432")
+	}
+	if cfg.LogBackups == 0 {
+		cfg.LogBackups = 3
+	}
+	if cfg.LogBackups < 1 || cfg.LogBackups > 10 {
+		return errors.New("log_backups must be 1..10")
+	}
+	r := &cfg.runtime
+	if r.connectTimeout, err = durationOption(&cfg.ConnectTimeout, "5s", 100*time.Millisecond, 30*time.Second); err != nil {
+		return err
+	}
+	if r.idleTimeout, err = durationOption(&cfg.IdleTimeout, "2m", time.Second, 10*time.Minute); err != nil {
+		return err
+	}
+	if r.reconnectInitial, err = durationOption(&cfg.ReconnectInitial, "1s", time.Second, time.Minute); err != nil {
+		return err
+	}
+	if r.reconnectMax, err = durationOption(&cfg.ReconnectMax, "30s", time.Second, 5*time.Minute); err != nil {
+		return err
+	}
+	if r.reconnectAfter, err = durationOption(&cfg.ReconnectAfter, "2m", 30*time.Second, 30*time.Minute); err != nil {
+		return err
+	}
+	if r.resourceInterval, err = durationOption(&cfg.ResourceInterval, "30s", 5*time.Second, 10*time.Minute); err != nil {
+		return err
+	}
+	if r.reconnectMax < r.reconnectInitial {
+		return errors.New("reconnect_max must be at least reconnect_initial")
+	}
+	ports := make(map[int]bool)
+	if len(cfg.TCPForwards) > 16 {
+		return errors.New("at most 16 tcp_forwards are allowed")
+	}
+	names := make(map[string]bool)
+	for i := range cfg.TCPForwards {
+		f := &cfg.TCPForwards[i]
+		if !validPort(f.NetbirdPort) || ports[f.NetbirdPort] {
+			return fmt.Errorf("tcp_forwards[%d]: invalid or duplicate netbird_port", i)
+		}
+		ports[f.NetbirdPort] = true
+		if f.Name == "" {
+			f.Name = fmt.Sprintf("tcp-%d", f.NetbirdPort)
+		}
+		if len(f.Name) > 40 || strings.ContainsAny(f.Name, "\r\n\t") {
+			return fmt.Errorf("tcp_forwards[%d]: unsafe name", i)
+		}
+		if f.Name == "echo" || names[f.Name] {
+			return fmt.Errorf("tcp_forwards[%d]: duplicate or reserved name", i)
+		}
+		names[f.Name] = true
+		if err := validateLocalAddress(f.LocalAddress); err != nil {
+			return fmt.Errorf("tcp_forwards[%d]: %w", i, err)
+		}
+		if f.MaxConnections == 0 {
+			f.MaxConnections = 8
+			if f.MaxConnections > cfg.GlobalConnectionLimit {
+				f.MaxConnections = cfg.GlobalConnectionLimit
+			}
+		}
+		if f.MaxConnections < 1 || f.MaxConnections > cfg.GlobalConnectionLimit {
+			return fmt.Errorf("tcp_forwards[%d]: max_connections exceeds global limit", i)
+		}
+	}
+	if cfg.Echo.Enabled {
+		if !validPort(cfg.Echo.Port) || ports[cfg.Echo.Port] {
+			return errors.New("echo port is invalid or conflicts with a forward")
+		}
+		if cfg.Echo.MaxConnections == 0 {
+			cfg.Echo.MaxConnections = 4
+			if cfg.Echo.MaxConnections > cfg.GlobalConnectionLimit {
+				cfg.Echo.MaxConnections = cfg.GlobalConnectionLimit
+			}
+		}
+		if cfg.Echo.MaxConnections < 1 || cfg.Echo.MaxConnections > cfg.GlobalConnectionLimit {
+			return errors.New("echo max_connections exceeds global limit")
+		}
+	} else if cfg.Echo.Port != 0 {
+		return errors.New("echo port set while echo is disabled")
+	}
+	if cfg.OutboundTest.Enabled {
+		host, port, err := net.SplitHostPort(cfg.OutboundTest.Address)
+		if err != nil {
+			return errors.New("outbound_test.address must be an IP and port")
+		}
+		if _, err := netip.ParseAddr(host); err != nil {
+			return errors.New("outbound_test.address must use a peer IP")
+		}
+		p, err := strconv.Atoi(port)
+		if err != nil || !validPort(p) {
+			return errors.New("outbound_test.address needs a numeric TCP port")
+		}
+		if cfg.OutboundTest.Bytes == 0 {
+			cfg.OutboundTest.Bytes = 4096
+		}
+		if cfg.OutboundTest.Bytes < 1 || cfg.OutboundTest.Bytes > 1<<20 {
+			return errors.New("outbound_test.bytes must be 1..1048576")
+		}
+		if r.outboundInterval, err = durationOption(&cfg.OutboundTest.Interval, "60s", 5*time.Second, 10*time.Minute); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func existingPrivateKey(path string) (string, error) {

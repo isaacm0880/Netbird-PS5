@@ -3,6 +3,19 @@
   "setup_key": "REPLACE_WITH_YOUR_SETUP_KEY",
   "hostname": "PS5",
   "log_level": "info",
+  "mode": "diagnostic",
   "startup_timeout": "90s",
-  "diagnostic_duration": "60s"
+  "diagnostic_duration": "60s",
+  "tcp_forwards": [],
+  "echo": {"enabled": false},
+  "outbound_test": {"enabled": false},
+  "global_connection_limit": 32,
+  "connect_timeout": "5s",
+  "idle_timeout": "2m",
+  "reconnect_initial": "1s",
+  "reconnect_max": "30s",
+  "reconnect_after": "2m",
+  "resource_interval": "30s",
+  "log_max_bytes": 1048576,
+  "log_backups": 3
 }

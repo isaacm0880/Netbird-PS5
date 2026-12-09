@@ -1,6 +1,20 @@
 --- a/client/embed/embed.go
 +++ b/client/embed/embed.go
-@@ -298,0 +299,13 @@
+@@ -91,0 +92,3 @@
++	// DisableSSHServer prevents the embedded SSH server from being enabled by
++	// a stored profile. A forced MDM policy that re-enables it fails startup.
++	DisableSSHServer bool
+@@ -213,0 +217 @@
++	f := false
+@@ -230,0 +235,3 @@
++	if opts.DisableSSHServer {
++		input.ServerSSHAllowed = &f
++	}
+@@ -242,0 +250,3 @@
++	if opts.DisableSSHServer && config.ServerSSHAllowed != nil && *config.ServerSSHAllowed {
++		return nil, fmt.Errorf("embedded SSH server is forbidden by this client")
++	}
+@@ -298,0 +309,13 @@
 +	authCtx, cancelAuth := context.WithCancel(ctx)
 +	authDone := make(chan struct{})
 +	go func() {
@@ -14,16 +28,22 @@
 +		close(authDone)
 +		cancelAuth()
 +	}()
-@@ -300 +313 @@
+@@ -300 +323 @@
 -	authClient, err := auth.NewAuth(ctx, c.config.PrivateKey, c.config.ManagementURL, c.config)
 +	authClient, err := auth.NewAuth(authCtx, c.config.PrivateKey, c.config.ManagementURL, c.config)
-@@ -306 +319 @@
+@@ -306 +329 @@
 -	if err, _ := authClient.Login(ctx, c.setupKey, c.jwtToken); err != nil {
 +	if err, _ := authClient.Login(authCtx, c.setupKey, c.jwtToken); err != nil {
-@@ -307,0 +321,3 @@
-+	}
+@@ -308,0 +332,3 @@
 +	if err := startCtx.Err(); err != nil {
 +		return err
++	}
+@@ -523,0 +550,5 @@
++}
++
++// SnapshotStatus reads connection state without running network health probes.
++func (c *Client) SnapshotStatus() peer.FullStatus {
++	return c.recorder.GetFullStatus()
 --- a/client/system/info_freebsd.go
 +++ b/client/system/info_freebsd.go
 @@ -1 +1 @@

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -68,7 +69,6 @@ func main() {
 }
 
 func run() (runErr error) {
-	fmt.Printf("netbird-ps5: Go %s %s/%s initialized; GOMAXPROCS=%d\n", runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0))
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return fmt.Errorf("create data directory: %w", err)
 	}
@@ -77,21 +77,29 @@ func run() (runErr error) {
 		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
 		return err
 	}
-	f, err := os.OpenFile(dataDir+"/netbird-ps5.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := openRotatingLog(dataDir+"/netbird-ps5.log", cfg.LogMaxBytes, cfg.LogBackups)
 	if err != nil {
 		return fmt.Errorf("open log: %w", err)
 	}
 	defer f.Close()
-	redactor := &lineRedactor{dst: io.MultiWriter(os.Stdout, f), secret: cfg.SetupKey}
+	var sender io.Writer = os.Stdout
+	if cfg.Mode == "service" {
+		if err := detachSender(); err != nil {
+			return fmt.Errorf("detach service from payload sender: %w", err)
+		}
+		sender = nil
+	}
+	redactor := &lineRedactor{dst: bestEffortTee{file: f, sender: sender}, secret: cfg.SetupKey}
 	defer redactor.Flush()
 	log.SetOutput(redactor)
 	log.SetFlags(log.LstdFlags | log.LUTC)
+	log.Printf("Go %s %s/%s initialized; pid=%d GOMAXPROCS=%d", runtime.Version(), runtime.GOOS, runtime.GOARCH, os.Getpid(), runtime.GOMAXPROCS(0))
 	defer func() {
 		if runErr != nil {
-			log.Printf("diagnostic failure: %v", runErr)
+			log.Printf("NetBird failure: %v", runErr)
 		}
 	}()
-	log.Printf("configuration loaded: management=%s hostname=%s log_level=%s startup=%s diagnostic=%s", cfg.ManagementURL, cfg.Hostname, cfg.LogLevel, startup, diagnostic)
+	log.Printf("configuration loaded: pid=%d mode=%s management=%s hostname=%s log_level=%s startup=%s diagnostic=%s", os.Getpid(), cfg.Mode, cfg.ManagementURL, cfg.Hostname, cfg.LogLevel, startup, diagnostic)
 	log.Printf("startup stage: verifying TLS roots")
 	if err := os.Setenv("SSL_CERT_FILE", caPath); err != nil {
 		return fmt.Errorf("set TLS certificate path: %w", err)
@@ -132,7 +140,8 @@ func run() (runErr error) {
 		DeviceName: cfg.Hostname, SetupKey: cfg.SetupKey, PrivateKey: privateKey, ManagementURL: cfg.ManagementURL,
 		ConfigPath: dataDir + "/peer.json", StatePath: dataDir + "/state.json",
 		LogLevel: cfg.LogLevel, LogOutput: redactor,
-		DisableClientRoutes: true, BlockInbound: true, BlockLANAccess: true,
+		DisableClientRoutes: true, BlockInbound: len(cfg.TCPForwards) == 0 && !cfg.Echo.Enabled, BlockLANAccess: true,
+		DisableSSHServer: true,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize embedded client: %w", err)
@@ -140,34 +149,54 @@ func run() (runErr error) {
 	log.Printf("embedded client initialized; identity and state paths configured")
 	ctx, stopSignal := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignal()
+	if cfg.Mode == "service" {
+		return runService(ctx, client, cfg, startup)
+	}
+	return runDiagnostic(ctx, client, cfg, startup, diagnostic)
+}
+
+func runDiagnostic(ctx context.Context, client *embed.Client, cfg config, startup, diagnostic time.Duration) error {
 	startCtx, cancelStart := context.WithTimeout(ctx, startup)
-	defer cancelStart()
 	log.Printf("startup stage: connecting and authenticating to management")
-	if err := client.Start(startCtx); err != nil {
+	err := client.Start(startCtx)
+	cancelStart()
+	disarmWatchdog()
+	if err != nil {
 		return fmt.Errorf("start embedded client: %w", err)
 	}
 	log.Printf("management authentication completed; userspace WireGuard/netstack engine started")
+	defer func() { _ = stopClient(client) }()
+	manager := newForwardManager(ctx, cfg, client.ListenTCP)
+	if err := manager.Start(); err != nil {
+		return err
+	}
+	defer manager.Stop()
+	testCtx, stopTests := context.WithCancel(ctx)
+	var testWG sync.WaitGroup
+	var testActive atomic.Bool
+	defer func() { stopTests(); testWG.Wait() }()
 	log.Printf("checking management, signalling, relay and peer status")
-	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := client.Stop(stopCtx); err != nil {
-			log.Printf("shutdown error: %v", err)
-		} else {
-			log.Printf("client stopped cleanly")
-		}
-	}()
 	timer := time.NewTimer(diagnostic)
 	defer timer.Stop()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	established := false
+	var lastOutbound time.Time
 	for {
 		connected, err := reportStatus(client)
 		if err != nil {
 			log.Printf("status error: %v", err)
 		}
 		established = connected
+		if cfg.OutboundTest.Enabled && time.Since(lastOutbound) >= cfg.runtime.outboundInterval && testActive.CompareAndSwap(false, true) {
+			lastOutbound = time.Now()
+			testWG.Add(1)
+			go func() {
+				defer testWG.Done()
+				defer testActive.Store(false)
+				runConfiguredOutbound(testCtx, client, cfg)
+			}()
+		}
 		select {
 		case <-ctx.Done():
 			log.Printf("shutdown requested: %v", ctx.Err())
