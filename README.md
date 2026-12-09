@@ -67,8 +67,11 @@ persistent service with reconnect monitoring. The new native process lock,
 service mode, TCP forwarding and application traffic tests have passed host
 tests and cross-compilation. Persistent service, identity reuse, WireGuard,
 resource logs, duplicate rejection and clean termination were also confirmed
-on PS5 with `8e4384b`. TCP forwarding and application traffic through the
-tunnel have not yet been tested on PS5. See
+on PS5 with `8e4384b`. Later hardware tests confirmed inbound/outbound TCP,
+web manager transfers on port 8888, Payload Manager access on port 8084,
+remote access outside the LAN, network interruption recovery and NanoDNS
+coexistence. A 10 MiB echo passed; a 100 MiB echo stalled after 3,584,640
+correct bytes. See the [transfer diagnostics](docs/TRANSFER_DIAGNOSTICS.md) and
 [architecture and test notes](docs/ARCHITECTURE.md) for configuration and
 manual tests.
 
@@ -85,9 +88,9 @@ confirmed prompt sender EOF while NetBird stayed online, duplicate rejection,
 Payload Manager termination and identity/IP reuse. That ELF is backed up as
 `out/netbird-ps5-sender-eof-hardware-working.elf`. Its 39,066,424-byte upload
 took 14.771 seconds; mapping/relocation took 18 ms and the service was active
-at elapsed_ms=1572. The next build fixes notification CIDR parsing and logs
-native and Go notification attempts. Notifications, application traffic,
-network interruption recovery and long-term stability remain unverified.
+at elapsed_ms=1572. Connected, duplicate and shutdown notifications and
+automatic network recovery have since worked on hardware. Long-term
+stability and the cause of a large echo transfer stall remain unverified.
 
 Create a local configuration from `cmd/netbird-ps5/config.example.json` and
 upload it to `/data/netbird/config.json` with mode `0600`. Keep the existing CA
@@ -102,8 +105,8 @@ No forwarding or test listener is enabled by default. Configured TCP ports
 listen on the NetBird userspace interface and forward only to a specified
 loopback or assigned private PS5 address. NetBird access policies remain in
 force. System DNS, host routing, NanoDNS and the kernel network stack are not
-modified. A PS5 hardware test is required before treating forwarding or
-application traffic as verified.
+modified. Manual forwarding and application traffic have worked on PS5, but
+ACL denial behavior and sustained 100 MiB echo traffic still need testing.
 
 See the [application traffic test plan](docs/APPLICATION_TRAFFIC_TESTS.md) for
 explicit echo, web manager, outbound, integrity and ACL checks.

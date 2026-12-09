@@ -1,9 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"strconv"
@@ -18,6 +18,28 @@ type forwardCounters struct {
 	rejected     atomic.Uint64
 	bytesToLocal atomic.Uint64
 	bytesToPeer  atomic.Uint64
+}
+
+type connectionProgress struct {
+	toLocal atomic.Uint64
+	toPeer  atomic.Uint64
+	lastIO  atomic.Int64
+}
+
+func (p *connectionProgress) activity() { p.lastIO.Store(time.Now().UnixNano()) }
+
+func watchConnection(done <-chan struct{}, name string, id uint64, p *connectionProgress) {
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+			log.Printf("connection progress: name=%s id=%d bytes_to_local=%d bytes_to_peer=%d since_last_io=%s",
+				name, id, p.toLocal.Load(), p.toPeer.Load(), time.Since(time.Unix(0, p.lastIO.Load())).Round(time.Second))
+		}
+	}
 }
 
 type listenerSpec struct {
@@ -116,11 +138,22 @@ func (m *forwardManager) accept(listener net.Listener, spec listenerSpec) {
 		m.connections[conn] = struct{}{}
 		m.mu.Unlock()
 		spec.counters.active.Add(1)
-		spec.counters.connections.Add(1)
+		id := spec.counters.connections.Add(1)
 		m.wg.Add(1)
 		go func() {
 			defer m.wg.Done()
+			progress := &connectionProgress{}
+			progress.activity()
+			watchDone := make(chan struct{})
+			watchExited := make(chan struct{})
+			go func() { defer close(watchExited); watchConnection(watchDone, spec.name, id, progress) }()
+			started := time.Now()
+			log.Printf("connection started: name=%s id=%d peer=%s", spec.name, id, conn.RemoteAddr())
 			defer func() {
+				close(watchDone)
+				<-watchExited
+				log.Printf("connection finished: name=%s id=%d duration=%s bytes_to_local=%d bytes_to_peer=%d", spec.name, id,
+					time.Since(started).Round(time.Millisecond), progress.toLocal.Load(), progress.toPeer.Load())
 				conn.Close()
 				m.mu.Lock()
 				delete(m.connections, conn)
@@ -130,10 +163,10 @@ func (m *forwardManager) accept(listener net.Listener, spec listenerSpec) {
 				<-m.global
 			}()
 			if spec.echo {
-				m.echo(conn, spec.counters)
+				m.echo(conn, spec.counters, progress, id)
 				return
 			}
-			m.proxy(conn, spec)
+			m.proxy(conn, spec, progress, id)
 		}()
 	}
 }
@@ -148,12 +181,12 @@ func (m *forwardManager) track(conn net.Conn) bool {
 	return true
 }
 
-func (m *forwardManager) proxy(peer net.Conn, spec listenerSpec) {
+func (m *forwardManager) proxy(peer net.Conn, spec listenerSpec, progress *connectionProgress, id uint64) {
 	ctx, cancel := context.WithTimeout(m.ctx, m.config.runtime.connectTimeout)
 	defer cancel()
 	local, err := (&net.Dialer{}).DialContext(ctx, "tcp", spec.target)
 	if err != nil {
-		log.Printf("forward %s: local service unavailable: %v", spec.name, err)
+		log.Printf("forward %s id=%d: local service unavailable: %v", spec.name, id, err)
 		return
 	}
 	if !m.track(local) {
@@ -161,22 +194,26 @@ func (m *forwardManager) proxy(peer net.Conn, spec listenerSpec) {
 		return
 	}
 	defer func() { local.Close(); m.mu.Lock(); delete(m.connections, local); m.mu.Unlock() }()
-	log.Printf("forward %s: connected peer=%s local=%s", spec.name, peer.RemoteAddr(), spec.target)
-	done := make(chan struct{}, 2)
+	log.Printf("forward %s id=%d: connected local=%s", spec.name, id, spec.target)
+	done := make(chan error, 2)
 	go func() {
-		copyHalf(local, peer, m.config.runtime.idleTimeout, &spec.counters.bytesToLocal)
-		done <- struct{}{}
+		done <- copyHalf(local, peer, m.config.runtime.idleTimeout, &spec.counters.bytesToLocal, &progress.toLocal, progress)
 	}()
 	go func() {
-		copyHalf(peer, local, m.config.runtime.idleTimeout, &spec.counters.bytesToPeer)
-		done <- struct{}{}
+		done <- copyHalf(peer, local, m.config.runtime.idleTimeout, &spec.counters.bytesToPeer, &progress.toPeer, progress)
 	}()
-	<-done
-	<-done
-	log.Printf("forward %s: connection closed", spec.name)
+	first := <-done
+	if first != nil {
+		_ = peer.Close()
+		_ = local.Close()
+	}
+	second := <-done
+	if first != nil || second != nil {
+		log.Printf("forward %s id=%d: transfer stopped first=%v second=%v", spec.name, id, first, second)
+	}
 }
 
-func copyHalf(dst, src net.Conn, idle time.Duration, count *atomic.Uint64) {
+func copyHalf(dst, src net.Conn, idle time.Duration, count, individual *atomic.Uint64, progress *connectionProgress) error {
 	defer func() {
 		if half, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = half.CloseWrite()
@@ -187,38 +224,69 @@ func copyHalf(dst, src net.Conn, idle time.Duration, count *atomic.Uint64) {
 		_ = src.SetReadDeadline(time.Now().Add(idle))
 		n, err := src.Read(buf)
 		if n > 0 {
-			_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			progress.activity()
 			remaining := buf[:n]
 			for len(remaining) > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idle))
 				written, writeErr := dst.Write(remaining)
 				count.Add(uint64(written))
+				individual.Add(uint64(written))
+				if written > 0 {
+					progress.activity()
+				}
 				remaining = remaining[written:]
-				if writeErr != nil || written == 0 {
-					return
+				if writeErr != nil {
+					return writeErr
+				}
+				if written == 0 {
+					return io.ErrShortWrite
 				}
 			}
 		}
+		if err == io.EOF {
+			return nil
+		}
 		if err != nil {
-			return
+			return err
 		}
 	}
 }
 
-func (m *forwardManager) echo(conn net.Conn, counters *forwardCounters) {
+func (m *forwardManager) echo(conn net.Conn, counters *forwardCounters, progress *connectionProgress, id uint64) {
 	buf := make([]byte, 32<<10)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(m.config.runtime.idleTimeout))
 		n, err := conn.Read(buf)
 		if n > 0 {
 			counters.bytesToLocal.Add(uint64(n))
-			_ = conn.SetWriteDeadline(time.Now().Add(m.config.runtime.idleTimeout))
-			written, writeErr := bytes.NewReader(buf[:n]).WriteTo(conn)
-			counters.bytesToPeer.Add(uint64(written))
-			if writeErr != nil {
-				return
+			progress.toLocal.Add(uint64(n))
+			progress.activity()
+			remaining := buf[:n]
+			for len(remaining) > 0 {
+				_ = conn.SetWriteDeadline(time.Now().Add(m.config.runtime.idleTimeout))
+				written, writeErr := conn.Write(remaining)
+				counters.bytesToPeer.Add(uint64(written))
+				progress.toPeer.Add(uint64(written))
+				if written > 0 {
+					progress.activity()
+				}
+				remaining = remaining[written:]
+				if writeErr != nil {
+					log.Printf("echo id=%d: write stopped: %v", id, writeErr)
+					return
+				}
+				if written == 0 {
+					log.Printf("echo id=%d: write stopped: %v", id, io.ErrShortWrite)
+					return
+				}
 			}
 		}
+		if err == io.EOF {
+			log.Printf("echo id=%d: peer half-closed", id)
+			return
+		}
 		if err != nil {
+			log.Printf("echo id=%d: read stopped: %v", id, err)
 			return
 		}
 	}

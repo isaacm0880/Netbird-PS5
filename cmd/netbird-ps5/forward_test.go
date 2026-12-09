@@ -3,17 +3,226 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func testForwardConfig(target string) config {
 	return config{GlobalConnectionLimit: 2, TCPForwards: []forwardConfig{{Name: "test", NetbirdPort: 12000, LocalAddress: target, MaxConnections: 2}}, runtime: runtimeOptions{connectTimeout: time.Second, idleTimeout: 2 * time.Second}}
+}
+
+func exerciseLargeEcho(t *testing.T, cfg config, target string, size int64) {
+	t.Helper()
+	var overlay net.Listener
+	m := newForwardManager(context.Background(), cfg, func(string) (net.Listener, error) {
+		var err error
+		overlay, err = net.Listen("tcp", "127.0.0.1:0")
+		return overlay, err
+	})
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
+	peer, err := net.Dial("tcp", overlay.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(60 * time.Second))
+	chunk := make([]byte, 64<<10)
+	for i := range chunk {
+		chunk[i] = byte(i*31 + 7)
+	}
+	expected := sha256.New()
+	written := make(chan error, 1)
+	go func() {
+		for n := int64(0); n < size; {
+			part := chunk
+			if size-n < int64(len(part)) {
+				part = part[:size-n]
+			}
+			if _, err := peer.Write(part); err != nil {
+				written <- err
+				return
+			}
+			_, _ = expected.Write(part)
+			n += int64(len(part))
+		}
+		written <- peer.(*net.TCPConn).CloseWrite()
+	}()
+	received := sha256.New()
+	n, err := io.Copy(received, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	if n != size || !bytes.Equal(received.Sum(nil), expected.Sum(nil)) {
+		t.Fatalf("%s: received %d/%d bytes, hash match=%t", target, n, size, bytes.Equal(received.Sum(nil), expected.Sum(nil)))
+	}
+}
+
+func TestEchoLargeBidirectionalTransfer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("100 MiB transfer")
+	}
+	cfg := config{GlobalConnectionLimit: 2, Echo: echoConfig{Enabled: true, Port: 19001, MaxConnections: 2}, runtime: runtimeOptions{idleTimeout: 15 * time.Second}}
+	exerciseLargeEcho(t, cfg, "echo", 100<<20)
+}
+
+func TestForwardLargeBidirectionalTransfer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("32 MiB transfer")
+	}
+	local, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	go func() {
+		conn, err := local.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(conn, conn)
+	}()
+	cfg := testForwardConfig(local.Addr().String())
+	cfg.runtime.idleTimeout = 15 * time.Second
+	exerciseLargeEcho(t, cfg, "forward", 32<<20)
+}
+
+func TestEchoSlowReceiverAndInterruptedTransfer(t *testing.T) {
+	cfg := config{runtime: runtimeOptions{idleTimeout: 100 * time.Millisecond}}
+	m := &forwardManager{config: cfg}
+	server, peer := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); m.echo(server, &forwardCounters{}, &connectionProgress{}, 1) }()
+	go func() { _, _ = peer.Write(make([]byte, 64<<10)) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("slow receiver held echo past write deadline")
+	}
+	_ = peer.Close()
+	_ = server.Close()
+
+	server, peer = net.Pipe()
+	done = make(chan struct{})
+	go func() { defer close(done); m.echo(server, &forwardCounters{}, &connectionProgress{}, 2) }()
+	_ = peer.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("interrupted echo did not stop")
+	}
+	_ = server.Close()
+}
+
+func TestForwardUnidirectionalTransfer(t *testing.T) {
+	local, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	received := make(chan int64, 1)
+	go func() {
+		conn, err := local.Accept()
+		if err != nil {
+			received <- -1
+			return
+		}
+		defer conn.Close()
+		n, _ := io.Copy(io.Discard, conn)
+		received <- n
+	}()
+	var overlay net.Listener
+	m := newForwardManager(context.Background(), testForwardConfig(local.Addr().String()), func(string) (net.Listener, error) {
+		var err error
+		overlay, err = net.Listen("tcp", "127.0.0.1:0")
+		return overlay, err
+	})
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
+	peer, err := net.Dial("tcp", overlay.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := peer.Write(make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.Copy(io.Discard, peer); err != nil || n != 0 {
+		t.Fatalf("unexpected response: %d %v", n, err)
+	}
+	if n := <-received; n != 1<<20 {
+		t.Fatalf("local received %d", n)
+	}
+}
+
+func TestEchoConcurrentConnections(t *testing.T) {
+	cfg := config{GlobalConnectionLimit: 4, Echo: echoConfig{Enabled: true, Port: 19001, MaxConnections: 4}, runtime: runtimeOptions{idleTimeout: 2 * time.Second}}
+	var overlay net.Listener
+	m := newForwardManager(context.Background(), cfg, func(string) (net.Listener, error) {
+		var err error
+		overlay, err = net.Listen("tcp", "127.0.0.1:0")
+		return overlay, err
+	})
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errors := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			peer, err := net.Dial("tcp", overlay.Addr().String())
+			if err != nil {
+				errors <- err
+				return
+			}
+			defer peer.Close()
+			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+			payload := bytes.Repeat([]byte("abcd"), 8192)
+			if _, err := peer.Write(payload); err != nil {
+				errors <- err
+				return
+			}
+			got := make([]byte, len(payload))
+			if _, err := io.ReadFull(peer, got); err != nil {
+				errors <- err
+				return
+			}
+			if !bytes.Equal(got, payload) {
+				errors <- fmt.Errorf("concurrent echo mismatch")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errors)
+	for err := range errors {
+		t.Error(err)
+	}
+	m.Stop()
+	if got := m.stats["echo"].active.Load(); got != 0 {
+		t.Fatalf("active after stop: %d", got)
+	}
 }
 
 func TestForwardBidirectionalHalfClose(t *testing.T) {

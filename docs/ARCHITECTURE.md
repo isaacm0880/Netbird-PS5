@@ -147,7 +147,7 @@ management, signalling and WebSocket relays, discovered peers, established
 direct connections and WireGuard handshakes, completed 60-second diagnostic
 sessions, and shut down at the application level. The same peer identity and
 assigned NetBird IP survived relaunches. The peer appeared in the dashboard.
-Actual application bytes through the tunnel have not yet been verified.
+Later hardware tests verified inbound and outbound TCP application bytes.
 
 Hardware testing of `8e4384b` additionally confirmed persistent service
 startup, stable peer identity and assigned IP, correct dashboard online/offline
@@ -167,6 +167,16 @@ entry. Sender EOF arrived 2.176 seconds after upload. Network transfer
 dominates startup; no further runtime startup optimization is planned. The
 hardware-working ELF is preserved as
 `out/netbird-ps5-sender-eof-hardware-working.elf`.
+
+The current hardware build also connected through Payload Manager directly,
+showed connected, duplicate and intentional shutdown notifications, forwarded
+web file manager uploads/downloads on TCP 8888 and the Payload Manager web
+interface on TCP 8084, worked from outside the local LAN, recovered after a
+PS5 network interruption and coexisted with NanoDNS. A 10 MiB bidirectional
+echo had matching SHA-256 hashes in 4.17 s; a subsequent 100 MiB test stalled
+after returning 3,584,640 correct bytes before timing out. See
+[sustained transfer diagnostics](TRANSFER_DIAGNOSTICS.md). The tested ELF is
+preserved as `out/netbird-ps5-traffic-hardware-working.elf`.
 
 The first client ELF crashed while FreeBSD `GetInfo` tried to run `uname` and
 indexed an absent version token; `/etc/os-release` was also absent. The
