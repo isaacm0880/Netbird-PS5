@@ -77,7 +77,7 @@ func main() {
 		}
 		startupReport("exit: pid=%d code=1", os.Getpid())
 		startupReport("lock lifecycle: process exit releases native lock fd=%s", os.Getenv("PS5_LOCK_FD"))
-		notifyBestEffort(startupNotificationsEnabled, "NetBird failed to start\nCheck /data/netbird/launcher.log")
+		notifyBestEffort(startupNotificationsEnabled, "startup_failure", "NetBird failed to start\nCheck /data/netbird/launcher.log")
 		os.Exit(1)
 	}
 	startupReport("exit: pid=%d code=0", os.Getpid())
@@ -132,9 +132,9 @@ func closeSender() {
 		}
 		_ = os.Unsetenv("PS5_SENDER_FD")
 	}
-	if err := os.Stdin.Close(); err != nil {
-		startupReport("sender detach: close stdin failed: %v", err)
-	}
+	// PS5 has returned EPERM when closing fd 0. SHUT_WR on the saved sender
+	// socket already delivers EOF; leave loader-owned stdin untouched.
+	startupReport("sender detach: stdin fd=0 retained")
 }
 
 func shutdownSender(fd int) error { return syscall.Shutdown(fd, syscall.SHUT_WR) }
@@ -160,6 +160,11 @@ func run() (runErr error) {
 	startupReport("stage=config_load complete mode=%s", cfg.Mode)
 	startupSecret = cfg.SetupKey
 	startupNotificationsEnabled = cfg.notificationsEnabled()
+	if cfg.Notifications == nil {
+		startupReport("notification configuration: enabled=true source=default")
+	} else {
+		startupReport("notification configuration: enabled=%t source=config", cfg.notificationsEnabled())
+	}
 	startupReport("stage=log_open begin")
 	f, err := openRotatingLog(dataDir+"/netbird-ps5.log", cfg.LogMaxBytes, cfg.LogBackups)
 	if err != nil {

@@ -95,7 +95,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	connectedNotificationSent := false
 	defer func() {
 		if ctx.Err() != nil && connectedNotificationSent {
-			notifyBestEffort(cfg.notificationsEnabled(), "NetBird disconnected")
+			notifyBestEffort(cfg.notificationsEnabled(), "disconnected", "NetBird disconnected")
 		}
 	}()
 	for ctx.Err() == nil {
@@ -186,6 +186,7 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 	}
 	var offline offlineTracker
 	wasMgm, wasSignal := false, false
+	lastNotificationState := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -194,7 +195,14 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 		case <-statusTick.C:
 			status := client.SnapshotStatus()
 			mgm, signal := status.ManagementState.Connected, status.SignalState.Connected
-			if mgm && signal && !*connectedNotificationSent {
+			if !*connectedNotificationSent {
+				state := fmt.Sprintf("management=%t signalling=%t assigned_ip=%s", mgm, signal, status.LocalPeerState.IP)
+				if state != lastNotificationState {
+					log.Printf("notification: connected eligibility %s", state)
+					lastNotificationState = state
+				}
+			}
+			if mgm && !*connectedNotificationSent {
 				*connectedNotificationSent = notifyConnected(cfg.notificationsEnabled(), status.LocalPeerState.IP)
 			}
 			if mgm != wasMgm || signal != wasSignal {

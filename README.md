@@ -80,8 +80,14 @@ to the launcher log and ELF sender. It keeps the sender attached until the
 service is active. Hardware testing confirmed startup, Payload Manager
 termination, SIGTERM cancellation and lock release. The exact earlier failing
 operation was not isolated. The `8e4384b` ELF is preserved locally as
-`out/netbird-ps5-service-hardware-working.elf`; the next build's sender EOF,
-timing and notification changes await hardware validation.
+`out/netbird-ps5-service-hardware-working.elf`. Hardware testing of `55c1d10`
+confirmed prompt sender EOF while NetBird stayed online, duplicate rejection,
+Payload Manager termination and identity/IP reuse. That ELF is backed up as
+`out/netbird-ps5-sender-eof-hardware-working.elf`. Its 39,066,424-byte upload
+took 14.771 seconds; mapping/relocation took 18 ms and the service was active
+at elapsed_ms=1572. The next build fixes notification CIDR parsing and logs
+native and Go notification attempts. Notifications, application traffic,
+network interruption recovery and long-term stability remain unverified.
 
 Create a local configuration from `cmd/netbird-ps5/config.example.json` and
 upload it to `/data/netbird/config.json` with mode `0600`. Keep the existing CA
@@ -98,3 +104,6 @@ loopback or assigned private PS5 address. NetBird access policies remain in
 force. System DNS, host routing, NanoDNS and the kernel network stack are not
 modified. A PS5 hardware test is required before treating forwarding or
 application traffic as verified.
+
+See the [application traffic test plan](docs/APPLICATION_TRAFFIC_TESTS.md) for
+explicit echo, web manager, outbound, integrity and ACL checks.

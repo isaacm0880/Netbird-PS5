@@ -1,7 +1,9 @@
 /* Notification request layout follows upstream ps5-tailscale launcher/report.c
  * (GPL-3.0; see LICENSE.upstream). Failures never affect startup. */
 #include "notify.h"
+#include "report.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -32,11 +34,17 @@ int ps5_notifications_enabled(void) {
   return strncmp(key, "false", 5) != 0;
 }
 
-void ps5_notify(const char *message) {
-  if (!ps5_notifications_enabled()) return;
+void ps5_notify(const char *event, const char *message) {
+  int enabled = ps5_notifications_enabled();
+  report_log("launcher: notification event=%s enabled=%d", event, enabled);
+  if (!enabled) return;
   notify_request_t req = {0};
   size_t n = strlen(message);
   if (n >= sizeof(req.message)) n = sizeof(req.message) - 1;
   memcpy(req.message, message, n);
-  (void)sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+  errno = 0;
+  int rc = sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+  int saved_errno = errno;
+  report_log("launcher: notification event=%s API=sceKernelSendNotificationRequest rc=%d rc_hex=%#x errno=%d",
+             event, rc, (unsigned)rc, saved_errno);
 }

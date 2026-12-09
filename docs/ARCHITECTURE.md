@@ -155,9 +155,18 @@ status, WireGuard peer connections, resource diagnostics, duplicate-instance
 rejection (`NetBird is already running (PID: 386)`), Payload Manager
 termination, SIGTERM cancellation of reconnect loops, clean exit code 0 and
 native lock release. The Linux `nc -N` sender stayed open after service
-detachment and even after termination; the new socket write-side shutdown is
-intended to address this and remains untested on PS5. A roughly 20-second gap
-before first terminal output also remains to be measured by stage.
+detachment and even after termination. This was resolved and measured on the
+following `55c1d10` hardware test.
+
+Hardware testing of `55c1d10` confirmed sender EOF while NetBird remained
+online, duplicate sender exit, Payload Manager termination/relaunch and peer
+identity/IP reuse. The 39,066,424-byte ELF took 14.771 seconds to upload;
+first terminal output arrived 0.606 seconds later. Go image copy and
+relocation took 18 ms, and the service was active 1.572 seconds after native
+entry. Sender EOF arrived 2.176 seconds after upload. Network transfer
+dominates startup; no further runtime startup optimization is planned. The
+hardware-working ELF is preserved as
+`out/netbird-ps5-sender-eof-hardware-working.elf`.
 
 The first client ELF crashed while FreeBSD `GetInfo` tried to run `uname` and
 indexed an absent version token; `/etc/os-release` was also absent. The
@@ -224,11 +233,13 @@ Omitting `mode` retains the existing bounded `diagnostic` session. Explicit
 `"mode":"service"` runs until signalled or terminated. The launcher saves the
 sender on a dedicated descriptor while redirecting Go stdout and stderr to
 the launcher log. Service mode shuts down the sender socket write side and
-closes the sender and stdin only after the embedded client and listeners start
+closes the saved sender only after the embedded client and listeners start
 successfully. Write-side shutdown is needed because another descriptor in
 the loader may still refer to the socket; plain close left Linux `nc -N`
-waiting even after service termination on `8e4384b`. The new shutdown path
-still needs PS5 validation. The launcher logs fd identities to distinguish
+waiting even after service termination on `8e4384b`. The shutdown path was
+confirmed on PS5 with `55c1d10`. Closing fd 0 on that build returned EPERM;
+the updated build leaves loader-owned stdin untouched because write-side
+socket shutdown already delivers EOF. The launcher logs fd identities to distinguish
 stdio, sender, lock and watchdog descriptors;
 application and upstream logs continue in a rotating file. The launcher
 captures Go stderr and panic traces in `/data/netbird/launcher.log`. Its
@@ -272,11 +283,36 @@ Go pop-ups. The native launcher uses the PS5 SDK notification request for
 duplicate launches and early native failures. The pure-Go client writes the
 same request layout to `/dev/notification0` for confirmed connection, Go
 startup failure and intentional service shutdown. Connected is shown once per
-service lifetime after management and signalling are connected and a valid
+service lifetime after management is connected and a valid
 assigned NetBird IP is available. Automatic reconnects do not repeat it.
 Notification errors are logged and ignored. The request layout follows the
 local upstream PS5 Tailscale implementation and retains its attribution.
 These pop-ups have not yet been tested on PS5 hardware.
+
+The connected notification in `55c1d10` did not appear and neither log
+recorded an attempt. NetBird records its assigned address with a CIDR suffix,
+while the notification code used `netip.ParseAddr`, which rejects CIDR. The
+updated code also accepts `netip.ParsePrefix`, uses its host address in the
+pop-up, and logs enablement, status eligibility, attempts and API results.
+The management status may become available after sender detachment; the
+service checks it on subsequent monitor ticks. A standalone native probe
+can distinguish SDK API behavior from the pure-Go `/dev/notification0` path
+on firmware 13.60.
+
+If the next build logs a connected notification attempt but the PS5 still
+shows no pop-up, build and manually send the separate probe. It does not
+initialize NetBird, touch peer state, or acquire the NetBird lock:
+
+```fish
+bash scripts/build-notification-probe.sh
+nc -N REPLACE_WITH_CONSOLE_LAN_IP 9021 < out/netbird-notification-probe.elf
+```
+
+The probe prints the SDK `sceKernelSendNotificationRequest` return code and
+errno, then the `/dev/notification0` open/write results. It requests two
+short pop-ups so the SDK and device paths can be compared independently.
+An API success code or full write confirms submission, not necessarily UI
+display; record both the terminal result and what appeared on screen.
 
 ### 2026-12-09 service startup regression
 
@@ -463,7 +499,7 @@ older backup ELF concurrently because it predates locking.
    "http://$PS5_NETBIRD_IP:18888/"` for the example web service, or
    `nc -vz "$PS5_NETBIRD_IP" 2121` for an FTP control port configured at 2121.
 6. **Outbound:** on a separate NetBird Linux peer, run
-   `socat TCP-LISTEN:19002,bind=0.0.0.0,reuseaddr,fork EXEC:/bin/cat`.
+   `socat TCP-LISTEN:19002,bind=$LINUX_NETBIRD_IP,reuseaddr,fork EXEC:/bin/cat`.
    Configure `outbound_test.address` to that peer's NetBird IP and port 19002,
    enable a NetBird policy permitting the PS5 to reach it, then check for
    `outbound test passed` with latency and verified bytes. For example:
@@ -480,6 +516,11 @@ older backup ELF concurrently because it predates locking.
    session. Watch CPU, heap, goroutines, logs, peer connectivity and DNS
    behavior. One earlier console crash remains unexplained; do not attribute
    it to NetBird without more evidence.
+
+The [application traffic test plan](APPLICATION_TRAFFIC_TESTS.md) gives full
+configuration fragments, Fish commands, transfer integrity checks and
+authorized/unauthorized NetBird policy tests. All of those features still
+require PS5 hardware validation.
 
 The QUIC library reported a restricted UDP receive buffer (requested 7168 KiB,
 received 41 KiB) on the validated console, while WebSocket relay connectivity

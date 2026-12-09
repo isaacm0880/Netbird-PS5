@@ -2,4 +2,4 @@
 
 package main
 
-func sendPS5Notification(string) error { return nil }
+func sendPS5Notification(string) (int, error) { return 0, nil }

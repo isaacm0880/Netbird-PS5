@@ -84,7 +84,7 @@ report_fail(const char *fmt, ...) {
   va_end(ap);
   fprintf(stderr, "%s\n", line);
   log_line(line);
-  ps5_notify("NetBird failed to start\nCheck /data/netbird/launcher.log");
+  ps5_notify("startup_failure", "NetBird failed to start\nCheck /data/netbird/launcher.log");
 }
 
 int

@@ -213,7 +213,7 @@ main(int argc, char **argv) {
   if (lock_fd < 0) {
     if (lock_fd == -2) {
       report_log("%s", lock_message);
-      ps5_notify("NetBird is already running");
+      ps5_notify("duplicate", "NetBird is already running");
     } else {
       report_fail("%s", lock_message);
     }

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +69,26 @@ func TestNotificationConfigurationAndAssignedIP(t *testing.T) {
 	}
 	if !notifyConnected(false, "100.64.1.2") {
 		t.Fatal("valid overlay IP rejected")
+	}
+	ip, ok := notificationIP("100.64.1.2/16")
+	if !ok || ip.String() != "100.64.1.2" {
+		t.Fatalf("CIDR assigned IP not parsed: %s %t", ip, ok)
+	}
+	if !notifyConnected(false, "100.64.1.2/16") {
+		t.Fatal("NetBird CIDR assigned IP rejected")
+	}
+	var notificationLog bytes.Buffer
+	previousOutput := log.Writer()
+	log.SetOutput(&notificationLog)
+	defer log.SetOutput(previousOutput)
+	if !notifyConnected(true, "100.64.1.2/16") {
+		t.Fatal("CIDR notification was not attempted")
+	}
+	if !strings.Contains(notificationLog.String(), "event=connected attempt API=/dev/notification0") {
+		t.Fatalf("missing notification attempt: %s", notificationLog.String())
+	}
+	if _, ok := notificationIP("100.64.1.2/garbage"); ok {
+		t.Fatal("malformed CIDR accepted")
 	}
 }
 
