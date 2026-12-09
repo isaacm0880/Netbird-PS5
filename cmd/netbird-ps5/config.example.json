@@ -1,0 +1,8 @@
+{
+  "management_url": "https://api.netbird.io:443",
+  "setup_key": "REPLACE_WITH_YOUR_SETUP_KEY",
+  "hostname": "PS5",
+  "log_level": "info",
+  "startup_timeout": "90s",
+  "diagnostic_duration": "60s"
+}

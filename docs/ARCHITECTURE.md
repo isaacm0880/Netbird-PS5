@@ -69,8 +69,10 @@ writing, so the evidence does not yet distinguish a test race from a PS5 socket
 or runtime fault. The updated probe uses 20 separate loopback listeners with a
 bounded PING/PONG/ACK exchange. It reports both endpoints' errors, per-iteration
 outcomes and an aggregate failure status. The launcher retains low-priority
-thread scheduling, `GOMAXPROCS=4` and a 120-second watchdog. The new ELF must
-be run on hardware before interpreting the result.
+thread scheduling, `GOMAXPROCS=4` and a 120-second watchdog. The updated probe
+has now passed six hardware runs on firmware 13.60: all 120 TCP exchanges and
+all 162 tests passed, with zero failures. Scheduling
+class 3/767 and TLS verification using the installed CA bundle also passed.
 
 Build with `./scripts/build-probe.sh`. The output is `out/netbird-probe.elf`;
 the known-working M0 copy at `out/netbird-probe-m0-working.elf` is untouched.
@@ -88,13 +90,11 @@ Tailscale launcher submodule is GPL-3.0. Keep submodules and attribution intact
 and review distribution obligations before releasing a combined binary.
 
 An initial `GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0` compile of `client/link`
-currently fails in `golang.zx2c4.com/wireguard/wgctrl`: `os_freebsd.go`
+failed in `golang.zx2c4.com/wireguard/wgctrl`: `os_freebsd.go`
 references `wgfreebsd.New`, but that implementation imports C and is removed
 when CGO is disabled. The regular FreeBSD kernel configurer brings this package
-into the dependency graph even though netstack mode would not use it. The next
-implementation step needs a narrowly scoped, licensed upstream patch or local
-module replacement that excludes the unused kernel path for pure-Go FreeBSD.
-Do not enable CGO merely to make this dependency compile on PS5.
+into the dependency graph even though netstack mode does not use it. The local
+`ps5`-tagged replacement described below resolves this compile blocker.
 
 `client/link` is a useful reference: it constructs `client/embed`, supplies
 identity/state paths, blocks inbound access, disables NAT mapping by default,
@@ -108,8 +108,8 @@ kernel TUN or `ifconfig` setup is expected on that path. The ordinary FreeBSD
 interface path does use `ifconfig` and a TUN and must stay unused. Netstack mode
 also avoids host route configuration; embedded options disable server routes,
 and `DisableClientRoutes` can be set for the initial payload. System DNS changes
-are suppressed in netstack mode. `CGO_ENABLED=0` is the target build setting,
-but the full dependency graph still needs a successful cross-compile.
+are suppressed in netstack mode. The embedded payload's full dependency graph
+now cross-compiles with `CGO_ENABLED=0`; runtime behavior remains untested.
 
 NetBird still needs working TLS roots and DNS to reach management, signaling
 and relays. Peer links use userspace WireGuard plus ICE/STUN/TURN and UDP where
@@ -134,3 +134,119 @@ apply NetBird policy, validate local destination restrictions and cleanly close
 both sides. `ListenUDP` can support a later Remote Play flow, with per-flow
 limits and timeouts. FTP may require multiple passive data ports. Do not enable
 system-wide routes, host TUN, generic proxying or unauthenticated listeners.
+
+
+## First embedded client payload (experimental)
+
+`cmd/netbird-ps5` uses `client/embed` with `NoUserspace=false`, which selects
+`NB_USE_NETSTACK_MODE=true`. It also sets `NB_DISABLE_NAT_MAPPER=true`, disables
+client routes, blocks inbound traffic and LAN access, and does not request a
+kernel TUN. `embed.New` initializes the client, and `Start` authenticates with
+management and starts the engine. The diagnostic loop reports management and
+signal connection flags, assigned overlay IP, discovered and connected peers,
+and relay probe results. It only marks the diagnostic session successful when
+management and signal are connected and an overlay IP is assigned at its end.
+A connected peer is reported only when the upstream peer status says connected.
+The session lasts at most 90 seconds after startup; startup is capped at 120
+seconds, shutdown at 10 seconds, and the launcher watchdog at 240 seconds.
+
+The application configuration is `/data/netbird/config.json` (mode `0600`).
+It is separate from upstream's persisted peer identity
+`/data/netbird/peer.json` and state `/data/netbird/state.json`. Upstream checks
+for an existing peer identity before using the setup key to register, so later
+starts should reconnect as the same peer if those files survive. This behavior
+requires confirmation on the console and in the dashboard. The setup key is
+never printed by our code; output is line-redacted before reaching stdout or
+`/data/netbird/netbird-ps5.log`. Upstream and launcher errors appear in
+`/data/netbird/launcher.log` when they occur before the Go logger starts.
+
+The CA bundle already verified by the hardware probe is required at
+`/data/netbird/ca-certificates.crt`. The payload checks that it contains usable
+certificates and sets `SSL_CERT_FILE` before contacting management. A future
+standalone release could embed a pinned, regularly refreshed CA bundle with
+Go's `embed` package, but that would add certificate provenance and update
+responsibilities. The experimental payload uses the separately installed file.
+
+### Pure-Go FreeBSD compatibility patch
+
+`scripts/prepare-wgctrl.sh` creates an ignored local copy of
+`golang.zx2c4.com/wireguard/wgctrl` at
+`v0.0.0-20241231184526-a9ab2273dd10`. Its upstream `LICENSE.md` is
+preserved in the generated local copy.
+The local app module replaces only this dependency from `toolchain/wgctrl`;
+the NetBird submodule is unmodified. The checked-in
+`patches/wgctrl-ps5.patch` contains the two-file change. It changes
+`os_freebsd.go` to exclude the `ps5` build tag and adds `os_freebsd_ps5.go`
+for `freebsd && ps5`.
+`wgctrl.New` then returns an explicit unsupported-kernel-WireGuard error.
+Ordinary Linux and FreeBSD selection stays unchanged. NetBird's userspace
+WireGuard device does not use `wgctrl.New`; this patch permits the dependency
+tree to compile with `CGO_ENABLED=0` while failing clearly if a kernel path is
+selected. The build script always passes `-tags ps5` and disables CGO.
+The app module also repeats NetBird's three upstream `replace` directives for
+CIRCL, easyjson and Wails, since Go does not inherit replacements from a
+replaced dependency module.
+
+`launcher/netbird` is an attributed GPL-3.0 adaptation of the pinned PS5
+Tailscale launcher. Its upstream license is included. It removes the
+Tailscale-specific home icon, notifications and paths, uses
+`/data/netbird/launcher.log`, and always selects the verified low scheduling
+class. The existing probe launcher and binaries remain untouched.
+
+### Remaining runtime risks
+
+Cross-compilation proves only that the selected FreeBSD code paths link.
+PS5 firmware 13.60 may differ from modern FreeBSD in sockets, interfaces,
+signal delivery, timers and filesystem semantics. NetBird's management gRPC,
+signal stream, WireGuard UDP, ICE/STUN/TURN and relay flows have not run on the
+console. The first run may reveal unsupported syscalls or resource limits.
+Upstream `Client.Status()` runs health probes and may block; the launcher
+watchdog is the final bound. The embedded client may use more memory and
+threads than the small networking probe. Certificate verification depends on
+the installed CA bundle. No port forwarding is enabled in this milestone.
+The linked ELF is a FreeBSD x86-64 PIE and names only the expected PS5 SPRX
+libraries. GNU `readelf` parses its dynamic table; LLVM `llvm-readelf` warns
+that the SDK target's `PT_DYNAMIC` span is not a multiple of an ELF dynamic
+entry. The probe uses the same linker arrangement, but this larger image has
+not been loaded on hardware, so the warning remains a runtime validation item.
+
+### Manual hardware test
+
+1. Keep the console's working CA bundle at
+   `/data/netbird/ca-certificates.crt`.
+2. Create the ignored local configuration with the commands below. Replace
+   the placeholder setup key; for self-hosting, set your HTTPS management
+   URL. The setup key must be a NetBird setup key, not an account password.
+3. Upload it to `/data/netbird/config.json` on the console and set remote mode
+   `0600`. The console's FTP port was not supplied; the commands prompt for
+   your active FTP service's port. They assume its root exposes `/data` and
+   supports `SITE CHMOD`. If it does not, use a console shell/file manager to
+   place the file and set the same permissions.
+4. Send the ELF to the loader at `192.168.0.212:9021`.
+5. Read `/data/netbird/netbird-ps5.log` and
+   `/data/netbird/launcher.log`, then check the NetBird dashboard for a peer
+   named `PS5` with the reported overlay IP. Repeat the run and confirm the
+   same peer identity is reused. A management or signalling flag of `false`,
+   missing assigned IP, or absent dashboard peer means registration is not yet
+   verified.
+
+From Fish on the development machine:
+
+```fish
+cd ~/Documents/Netbird-PS5
+cp cmd/netbird-ps5/config.example.json cmd/netbird-ps5/config.local.json
+chmod 600 cmd/netbird-ps5/config.local.json
+nano cmd/netbird-ps5/config.local.json
+./scripts/build-netbird-ps5.sh
+read -P 'PS5 FTP port: ' PS5_FTP_PORT
+curl --ftp-create-dirs -T cmd/netbird-ps5/config.local.json "ftp://192.168.0.212:$PS5_FTP_PORT//data/netbird/config.json"
+curl -Q 'SITE CHMOD 700 /data/netbird' -Q 'SITE CHMOD 600 /data/netbird/config.json' "ftp://192.168.0.212:$PS5_FTP_PORT/"
+nc -N 192.168.0.212 9021 < out/netbird-ps5.elf
+curl "ftp://192.168.0.212:$PS5_FTP_PORT//data/netbird/netbird-ps5.log" -o out/netbird-ps5-console.log
+curl "ftp://192.168.0.212:$PS5_FTP_PORT//data/netbird/launcher.log" -o out/netbird-launcher-console.log
+```
+
+The CA bundle is already installed on this console. If it is removed, restore
+the previously working `ca-certificates.crt` to `/data/netbird/` before the
+test. On a second run, leave `peer.json` and `state.json` in place and compare
+the dashboard peer identity and assigned IP; this tests persistence.

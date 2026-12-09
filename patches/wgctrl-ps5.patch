@@ -1,0 +1,25 @@
+--- a/os_freebsd.go
++++ b/os_freebsd.go
+@@ -1,2 +1,2 @@
+-//go:build freebsd
+-// +build freebsd
++//go:build freebsd && !ps5
++// +build freebsd,!ps5
+--- /dev/null
++++ b/os_freebsd_ps5.go
+@@ -0,0 +1,15 @@
++//go:build freebsd && ps5
++
++package wgctrl
++
++import (
++	"errors"
++
++	"golang.zx2c4.com/wireguard/wgctrl/internal/wginternal"
++)
++
++// The PS5 payload uses wireguard-go's userspace device, not a kernel interface.
++// A caller that accidentally selects the kernel configurer must fail clearly.
++func newClients() ([]wginternal.Client, error) {
++	return nil, errors.New("wgctrl: kernel WireGuard operations are unsupported on PS5; use userspace netstack")
++}

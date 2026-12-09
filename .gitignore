@@ -30,3 +30,6 @@
 .idea/
 .vscode/
 .DS_Store
+
+# Local PS5 enrollment configuration
+/cmd/netbird-ps5/config.local.json
