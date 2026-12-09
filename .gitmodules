@@ -1,0 +1,3 @@
+[submodule "upstream/ps5-tailscale"]
+	path = upstream/ps5-tailscale
+	url = https://github.com/holdmysocks/ps5-tailscale.git
