@@ -1,4 +1,14 @@
 #!/usr/bin/env bash
+
+# Configure the PS5 linker on Linux.
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+mkdir -p "$PROJECT_ROOT/toolchain/llvm/bin"
+rm -f "$PROJECT_ROOT/toolchain/llvm/bin/prospero-lld"
+printf "%s
+" "#!/bin/sh" "exec ld.lld "\$@"" > "$PROJECT_ROOT/toolchain/llvm/bin/prospero-lld"
+chmod +x "$PROJECT_ROOT/toolchain/llvm/bin/prospero-lld"
+export PATH="$PROJECT_ROOT/toolchain/llvm/bin:$PATH"
+
 # Minimal PS5 Go proof-of-life. This is NOT a NetBird client yet.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
