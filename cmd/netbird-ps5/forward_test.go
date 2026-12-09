@@ -103,7 +103,7 @@ func TestForwardLargeBidirectionalTransfer(t *testing.T) {
 
 func TestEchoSlowReceiverAndInterruptedTransfer(t *testing.T) {
 	cfg := config{runtime: runtimeOptions{idleTimeout: 100 * time.Millisecond}}
-	m := &forwardManager{config: cfg}
+	m := &forwardManager{config: cfg, runtime: cfg.runtime}
 	server, peer := net.Pipe()
 	done := make(chan struct{})
 	go func() { defer close(done); m.echo(server, &forwardCounters{}, &connectionProgress{}, 1) }()

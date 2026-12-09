@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +47,18 @@ type config struct {
 }
 
 func (cfg config) notificationsEnabled() bool { return cfg.Notifications == nil || *cfg.Notifications }
+
+// Only overlay listeners can change while the engine is running. In particular,
+// changing inbound policy, identity, logging, reconnect policy or resource limits
+// requires a full restart.
+func reloadableConfig(current, next config) error {
+	current.TCPForwards, next.TCPForwards = nil, nil
+	current.Echo, next.Echo = echoConfig{}, echoConfig{}
+	if !reflect.DeepEqual(current, next) {
+		return errors.New("configuration change requires a full service restart; only tcp_forwards and echo can be reloaded")
+	}
+	return nil
+}
 
 type forwardConfig struct {
 	Name           string `json:"name"`

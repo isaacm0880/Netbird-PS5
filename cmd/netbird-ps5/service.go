@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
@@ -112,7 +114,7 @@ func nextBackoff(current, max time.Duration) time.Duration {
 	return current * 2
 }
 
-func runService(ctx context.Context, client *embed.Client, cfg config, startup time.Duration) error {
+func runService(ctx context.Context, client *embed.Client, cfg config, startup time.Duration, reloads <-chan os.Signal) error {
 	log.Printf("persistent service starting: pid=%d", os.Getpid())
 	backoff := cfg.runtime.reconnectInitial
 	firstAttempt := true
@@ -121,6 +123,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	var mgmConnections, signalConnections uint64
 	senderDetached := false
 	connectedNotificationSent := false
+	engineInboundAllowed := len(cfg.TCPForwards) != 0 || cfg.Echo.Enabled
 	var notice connectivityNotice
 	defer func() {
 		if ctx.Err() != nil && connectedNotificationSent {
@@ -164,6 +167,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 		}
 		backoff = cfg.runtime.reconnectInitial
 		manager := newForwardManager(ctx, cfg, client.ListenTCP)
+		manager.inboundAllowed = engineInboundAllowed
 		manager.stats = forwardStats
 		if err := manager.Start(); err != nil {
 			if stopErr := stopClient(client); stopErr != nil {
@@ -177,7 +181,8 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			closeSender()
 			senderDetached = true
 		}
-		restart := monitorService(ctx, client, manager, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice)
+		restart := monitorService(ctx, client, manager, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice, reloads)
+		cfg = manager.config
 		manager.Stop()
 		forwardStats = manager.stats
 		if err := stopClient(client); err != nil {
@@ -197,13 +202,16 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	return nil
 }
 
-func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice) bool {
+func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice, reloads <-chan os.Signal) bool {
 	testCtx, stopTests := context.WithCancel(ctx)
 	var testWG sync.WaitGroup
 	var testActive atomic.Bool
 	defer func() { stopTests(); testWG.Wait() }()
 	statusTick := time.NewTicker(10 * time.Second)
 	defer statusTick.Stop()
+	reloadTick := time.NewTicker(10 * time.Second)
+	defer reloadTick.Stop()
+	configHash, _ := configFingerprint(dataDir + "/config.json")
 	resourceTick := time.NewTicker(cfg.runtime.resourceInterval)
 	defer resourceTick.Stop()
 	var outboundTick *time.Ticker
@@ -221,6 +229,20 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 		case <-ctx.Done():
 			log.Printf("service shutdown requested: %v", ctx.Err())
 			return false
+		case <-reloads:
+			if ctx.Err() != nil {
+				return false
+			}
+			reloadServiceConfig(manager, dataDir+"/config.json", "SIGHUP")
+			configHash, _ = configFingerprint(dataDir + "/config.json")
+		case <-reloadTick.C:
+			fingerprint, err := configFingerprint(dataDir + "/config.json")
+			if err != nil {
+				log.Printf("configuration reload check failed: %v", err)
+			} else if fingerprint != configHash {
+				configHash = fingerprint
+				reloadServiceConfig(manager, dataDir+"/config.json", "file change")
+			}
 		case <-statusTick.C:
 			if ctx.Err() != nil {
 				return false
@@ -292,6 +314,40 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 			}
 		}
 	}
+}
+
+func configFingerprint(path string) ([32]byte, error) {
+	var zero [32]byte
+	f, err := os.Open(path)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
+	if err != nil {
+		return zero, err
+	}
+	if len(data) > 1<<20 {
+		return zero, fmt.Errorf("configuration exceeds 1 MiB")
+	}
+	return sha256.Sum256(data), nil
+}
+
+func reloadServiceConfig(manager *forwardManager, path, reason string) error {
+	log.Printf("configuration reload requested: pid=%d reason=%s", os.Getpid(), reason)
+	next, _, _, err := loadConfig(path)
+	if err == nil {
+		err = reloadableConfig(manager.config, next)
+	}
+	if err == nil {
+		err = manager.ReloadForwarding(next)
+	}
+	if err != nil {
+		log.Printf("configuration reload rejected: %v", err)
+		return err
+	}
+	log.Printf("configuration reload applied: forwards=%d echo=%t", len(next.TCPForwards), next.Echo.Enabled)
+	return nil
 }
 
 func permanentAuthError(err error) bool {

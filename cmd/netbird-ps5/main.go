@@ -252,7 +252,10 @@ func run() (runErr error) {
 	}()
 	startupReport("stage=signal_setup complete")
 	if cfg.Mode == "service" {
-		return runService(ctx, client, cfg, startup)
+		reloads := make(chan os.Signal, 1)
+		signal.Notify(reloads, syscall.SIGHUP)
+		defer signal.Stop(reloads)
+		return runService(ctx, client, cfg, startup, reloads)
 	}
 	return runDiagnostic(ctx, client, cfg, startup, diagnostic)
 }

@@ -51,67 +51,141 @@ type listenerSpec struct {
 	counters *forwardCounters
 }
 
+type liveListener struct {
+	listener net.Listener
+	spec     atomic.Pointer[listenerSpec]
+	active   atomic.Int64
+	retired  atomic.Bool
+}
+
 type forwardManager struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	config      config
-	listen      func(string) (net.Listener, error)
-	global      chan struct{}
-	mu          sync.Mutex
-	listeners   []net.Listener
-	connections map[net.Conn]struct{}
-	stats       map[string]*forwardCounters
-	wg          sync.WaitGroup
+	ctx            context.Context
+	cancel         context.CancelFunc
+	config         config
+	runtime        runtimeOptions
+	listen         func(string) (net.Listener, error)
+	global         chan struct{}
+	mu             sync.Mutex
+	listeners      map[int]*liveListener
+	connections    map[net.Conn]struct{}
+	stats          map[string]*forwardCounters
+	wg             sync.WaitGroup
+	inboundAllowed bool
 }
 
 func newForwardManager(parent context.Context, cfg config, listen func(string) (net.Listener, error)) *forwardManager {
 	ctx, cancel := context.WithCancel(parent)
-	return &forwardManager{ctx: ctx, cancel: cancel, config: cfg, listen: listen, global: make(chan struct{}, cfg.GlobalConnectionLimit), connections: make(map[net.Conn]struct{}), stats: make(map[string]*forwardCounters)}
+	return &forwardManager{ctx: ctx, cancel: cancel, config: cfg, runtime: cfg.runtime, listen: listen, global: make(chan struct{}, cfg.GlobalConnectionLimit), listeners: make(map[int]*liveListener), connections: make(map[net.Conn]struct{}), stats: make(map[string]*forwardCounters), inboundAllowed: len(cfg.TCPForwards) != 0 || cfg.Echo.Enabled}
 }
 
-func (m *forwardManager) Start() error {
+func (m *forwardManager) specs(cfg config) []listenerSpec {
 	var specs []listenerSpec
-	for _, f := range m.config.TCPForwards {
+	for _, f := range cfg.TCPForwards {
 		stats := m.stats[f.Name]
 		if stats == nil {
 			stats = &forwardCounters{}
 		}
-		m.stats[f.Name] = stats
 		specs = append(specs, listenerSpec{name: f.Name, port: f.NetbirdPort, target: f.LocalAddress, limit: f.MaxConnections, counters: stats})
 	}
-	if m.config.Echo.Enabled {
+	if cfg.Echo.Enabled {
 		stats := m.stats["echo"]
 		if stats == nil {
 			stats = &forwardCounters{}
 		}
-		m.stats["echo"] = stats
-		specs = append(specs, listenerSpec{name: "echo", port: m.config.Echo.Port, limit: m.config.Echo.MaxConnections, echo: true, counters: stats})
+		specs = append(specs, listenerSpec{name: "echo", port: cfg.Echo.Port, limit: cfg.Echo.MaxConnections, echo: true, counters: stats})
 	}
+	return specs
+}
+
+func (m *forwardManager) Start() error {
+	specs := m.specs(m.config)
 	for _, spec := range specs {
 		listener, err := m.listen(net.JoinHostPort("", strconv.Itoa(spec.port)))
 		if err != nil {
 			m.Stop()
 			return fmt.Errorf("listen on NetBird port %d: %w", spec.port, err)
 		}
-		m.listeners = append(m.listeners, listener)
+		live := &liveListener{listener: listener}
+		copySpec := spec
+		live.spec.Store(&copySpec)
+		m.listeners[spec.port] = live
+		m.stats[spec.name] = spec.counters
 		log.Printf("overlay listener started: name=%s port=%d echo=%t", spec.name, spec.port, spec.echo)
 		m.wg.Add(1)
-		go m.accept(listener, spec)
+		go m.accept(live)
 	}
 	return nil
 }
 
-func (m *forwardManager) accept(listener net.Listener, spec listenerSpec) {
+// ReloadForwarding binds all new ports before changing any live listener.
+// Connections already accepted keep their original destination and limits.
+func (m *forwardManager) ReloadForwarding(next config) error {
+	if m.ctx.Err() != nil {
+		return m.ctx.Err()
+	}
+	specs := m.specs(next)
+	if !m.inboundAllowed && len(specs) != 0 {
+		return fmt.Errorf("enabling inbound traffic requires a full service restart")
+	}
+	wanted := make(map[int]listenerSpec, len(specs))
+	opened := make(map[int]*liveListener)
+	for _, spec := range specs {
+		wanted[spec.port] = spec
+		if _, exists := m.listeners[spec.port]; exists {
+			continue
+		}
+		listener, err := m.listen(net.JoinHostPort("", strconv.Itoa(spec.port)))
+		if err != nil {
+			for _, live := range opened {
+				_ = live.listener.Close()
+			}
+			return fmt.Errorf("reload listen on NetBird port %d: %w", spec.port, err)
+		}
+		live := &liveListener{listener: listener}
+		copySpec := spec
+		live.spec.Store(&copySpec)
+		opened[spec.port] = live
+	}
+	for port, live := range m.listeners {
+		if _, keep := wanted[port]; !keep {
+			live.retired.Store(true)
+			_ = live.listener.Close()
+			delete(m.listeners, port)
+			log.Printf("overlay listener removed: port=%d", port)
+		}
+	}
+	for _, spec := range specs {
+		copySpec := spec
+		if live, exists := m.listeners[spec.port]; exists {
+			live.spec.Store(&copySpec)
+		} else {
+			live := opened[spec.port]
+			m.listeners[spec.port] = live
+			m.wg.Add(1)
+			go m.accept(live)
+			log.Printf("overlay listener added: name=%s port=%d", spec.name, spec.port)
+		}
+		m.stats[spec.name] = spec.counters
+	}
+	m.config = next
+	return nil
+}
+
+func (m *forwardManager) accept(live *liveListener) {
 	defer m.wg.Done()
-	local := make(chan struct{}, spec.limit)
 	for {
-		conn, err := listener.Accept()
+		conn, err := live.listener.Accept()
 		if err != nil {
 			if m.ctx.Err() == nil {
-				log.Printf("overlay listener %s: %v", spec.name, err)
+				log.Printf("overlay listener %s: %v", live.spec.Load().name, err)
 			}
 			return
 		}
+		if live.retired.Load() || m.ctx.Err() != nil {
+			_ = conn.Close()
+			continue
+		}
+		spec := *live.spec.Load()
 		select {
 		case m.global <- struct{}{}:
 		default:
@@ -119,9 +193,8 @@ func (m *forwardManager) accept(listener net.Listener, spec listenerSpec) {
 			conn.Close()
 			continue
 		}
-		select {
-		case local <- struct{}{}:
-		default:
+		if live.active.Add(1) > int64(spec.limit) {
+			live.active.Add(-1)
 			<-m.global
 			spec.counters.rejected.Add(1)
 			conn.Close()
@@ -130,7 +203,7 @@ func (m *forwardManager) accept(listener net.Listener, spec listenerSpec) {
 		m.mu.Lock()
 		if m.ctx.Err() != nil {
 			m.mu.Unlock()
-			<-local
+			live.active.Add(-1)
 			<-m.global
 			conn.Close()
 			return
@@ -159,7 +232,7 @@ func (m *forwardManager) accept(listener net.Listener, spec listenerSpec) {
 				delete(m.connections, conn)
 				m.mu.Unlock()
 				spec.counters.active.Add(-1)
-				<-local
+				live.active.Add(-1)
 				<-m.global
 			}()
 			if spec.echo {
@@ -182,7 +255,7 @@ func (m *forwardManager) track(conn net.Conn) bool {
 }
 
 func (m *forwardManager) proxy(peer net.Conn, spec listenerSpec, progress *connectionProgress, id uint64) {
-	ctx, cancel := context.WithTimeout(m.ctx, m.config.runtime.connectTimeout)
+	ctx, cancel := context.WithTimeout(m.ctx, m.runtime.connectTimeout)
 	defer cancel()
 	local, err := (&net.Dialer{}).DialContext(ctx, "tcp", spec.target)
 	if err != nil {
@@ -197,10 +270,10 @@ func (m *forwardManager) proxy(peer net.Conn, spec listenerSpec, progress *conne
 	log.Printf("forward %s id=%d: connected local=%s", spec.name, id, spec.target)
 	done := make(chan error, 2)
 	go func() {
-		done <- copyHalf(local, peer, m.config.runtime.idleTimeout, &spec.counters.bytesToLocal, &progress.toLocal, progress)
+		done <- copyHalf(local, peer, m.runtime.idleTimeout, &spec.counters.bytesToLocal, &progress.toLocal, progress)
 	}()
 	go func() {
-		done <- copyHalf(peer, local, m.config.runtime.idleTimeout, &spec.counters.bytesToPeer, &progress.toPeer, progress)
+		done <- copyHalf(peer, local, m.runtime.idleTimeout, &spec.counters.bytesToPeer, &progress.toPeer, progress)
 	}()
 	first := <-done
 	if first != nil {
@@ -255,7 +328,7 @@ func copyHalf(dst, src net.Conn, idle time.Duration, count, individual *atomic.U
 func (m *forwardManager) echo(conn net.Conn, counters *forwardCounters, progress *connectionProgress, id uint64) {
 	buf := make([]byte, 32<<10)
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(m.config.runtime.idleTimeout))
+		_ = conn.SetReadDeadline(time.Now().Add(m.runtime.idleTimeout))
 		n, err := conn.Read(buf)
 		if n > 0 {
 			counters.bytesToLocal.Add(uint64(n))
@@ -263,7 +336,7 @@ func (m *forwardManager) echo(conn net.Conn, counters *forwardCounters, progress
 			progress.activity()
 			remaining := buf[:n]
 			for len(remaining) > 0 {
-				_ = conn.SetWriteDeadline(time.Now().Add(m.config.runtime.idleTimeout))
+				_ = conn.SetWriteDeadline(time.Now().Add(m.runtime.idleTimeout))
 				written, writeErr := conn.Write(remaining)
 				counters.bytesToPeer.Add(uint64(written))
 				progress.toPeer.Add(uint64(written))
@@ -295,8 +368,8 @@ func (m *forwardManager) echo(conn net.Conn, counters *forwardCounters, progress
 func (m *forwardManager) Stop() {
 	m.cancel()
 	m.mu.Lock()
-	for _, listener := range m.listeners {
-		_ = listener.Close()
+	for _, live := range m.listeners {
+		_ = live.listener.Close()
 	}
 	for conn := range m.connections {
 		_ = conn.Close()

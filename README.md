@@ -116,3 +116,8 @@ explicit echo, web manager, outbound, integrity and ACL checks.
 The [automatic forwarding investigation](docs/AUTOMATIC_FORWARDING.md)
 explains why catch-all same-port forwarding needs upstream netstack changes;
 manual forwarding stays the supported mode.
+
+In persistent service mode, edits to `tcp_forwards` and `echo` are validated
+and applied within 10 seconds without restarting the engine. Unchanged
+connections continue. Other settings need a service restart. See
+[configuration reload](docs/CONFIG_RELOAD.md) for rollback and test steps.
