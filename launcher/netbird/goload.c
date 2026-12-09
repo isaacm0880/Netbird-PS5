@@ -254,6 +254,8 @@ goload_run(const uint8_t *image, size_t size, char *const argv[], char *const en
   fprintf(stderr, "goload: image %p..%p entry %#lx stack %p..%p argc=%d\n", base,
           base + (max_vaddr - min_vaddr), (unsigned long)(bias + ehdr->e_entry), stack, stack + GO_STACK_SIZE, argc);
   dbg_install((uintptr_t)base, min_vaddr);
+  fflush(stderr);
+  report_capture_stderr();
 #else
   /* From here on nothing is printed by the launcher. If the Go runtime dies
    * before the daemon has opened its own log, its message lands in the

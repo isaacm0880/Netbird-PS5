@@ -7,8 +7,11 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 const dataDir = "/data/netbird"
@@ -55,8 +58,14 @@ func loadConfig(path string) (config, time.Duration, time.Duration, error) {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return cfg, 0, 0, errors.New("management_url must be an HTTPS URL without credentials or query")
 	}
-	if strings.TrimSpace(cfg.SetupKey) == "" || cfg.SetupKey == "REPLACE_WITH_YOUR_SETUP_KEY" {
-		return cfg, 0, 0, errors.New("setup_key is required")
+	if cfg.SetupKey == "REPLACE_WITH_YOUR_SETUP_KEY" {
+		cfg.SetupKey = ""
+	}
+	if strings.TrimSpace(cfg.SetupKey) == "" {
+		cfg.SetupKey = ""
+		if _, err := existingPrivateKey(filepath.Join(filepath.Dir(path), "peer.json")); err != nil {
+			return cfg, 0, 0, fmt.Errorf("setup_key is required for first registration: %w", err)
+		}
 	}
 	if cfg.Hostname == "" {
 		cfg.Hostname = "PS5"
@@ -79,4 +88,22 @@ func loadConfig(path string) (config, time.Duration, time.Duration, error) {
 		return cfg, 0, 0, errors.New("diagnostic_duration must be between 1ns and 90s")
 	}
 	return cfg, startup, diagnostic, nil
+}
+
+func existingPrivateKey(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var peer struct {
+		PrivateKey string `json:"PrivateKey"`
+	}
+	if err := json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&peer); err != nil {
+		return "", err
+	}
+	if _, err := wgtypes.ParseKey(peer.PrivateKey); err != nil {
+		return "", fmt.Errorf("invalid stored identity: %w", err)
+	}
+	return peer.PrivateKey, nil
 }

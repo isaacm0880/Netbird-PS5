@@ -132,7 +132,7 @@ require (
 	howett.net/plist v1.0.2-0.20250314012144-ee69052608d9 // indirect
 )
 
-replace github.com/netbirdio/netbird => ../../upstream/netbird
+replace github.com/netbirdio/netbird => ../../toolchain/netbird
 
 replace golang.zx2c4.com/wireguard/wgctrl => ../../toolchain/wgctrl
 

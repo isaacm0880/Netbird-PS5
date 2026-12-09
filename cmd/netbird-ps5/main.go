@@ -36,7 +36,7 @@ func (w *lineRedactor) Write(p []byte) (int, error) {
 		if i < 0 {
 			break
 		}
-		line := strings.ReplaceAll(w.pending[:i+1], w.secret, "[REDACTED]")
+		line := w.redact(w.pending[:i+1])
 		if _, err := io.WriteString(w.dst, line); err != nil {
 			return 0, err
 		}
@@ -48,9 +48,16 @@ func (w *lineRedactor) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.pending != "" {
-		_, _ = io.WriteString(w.dst, strings.ReplaceAll(w.pending, w.secret, "[REDACTED]"))
+		_, _ = io.WriteString(w.dst, w.redact(w.pending))
 		w.pending = ""
 	}
+}
+
+func (w *lineRedactor) redact(value string) string {
+	if w.secret == "" {
+		return value
+	}
+	return strings.ReplaceAll(value, w.secret, "[REDACTED]")
 }
 
 func main() {
@@ -85,6 +92,7 @@ func run() (runErr error) {
 		}
 	}()
 	log.Printf("configuration loaded: management=%s hostname=%s log_level=%s startup=%s diagnostic=%s", cfg.ManagementURL, cfg.Hostname, cfg.LogLevel, startup, diagnostic)
+	log.Printf("startup stage: verifying TLS roots")
 	if err := os.Setenv("SSL_CERT_FILE", caPath); err != nil {
 		return fmt.Errorf("set TLS certificate path: %w", err)
 	}
@@ -108,9 +116,20 @@ func run() (runErr error) {
 		return err
 	}
 	log.Printf("userspace WireGuard/netstack selected; kernel TUN, host routes, and NAT mapping disabled")
+	var privateKey string
+	if cfg.SetupKey == "" {
+		privateKey, err = existingPrivateKey(dataDir + "/peer.json")
+		if err != nil {
+			return fmt.Errorf("read existing peer identity: %w", err)
+		}
+		log.Printf("startup stage: reusing stored peer identity")
+	} else {
+		log.Printf("startup stage: stored identity will be reused if present")
+	}
 
+	log.Printf("startup stage: initializing embedded client")
 	client, err := embed.New(embed.Options{
-		DeviceName: cfg.Hostname, SetupKey: cfg.SetupKey, ManagementURL: cfg.ManagementURL,
+		DeviceName: cfg.Hostname, SetupKey: cfg.SetupKey, PrivateKey: privateKey, ManagementURL: cfg.ManagementURL,
 		ConfigPath: dataDir + "/peer.json", StatePath: dataDir + "/state.json",
 		LogLevel: cfg.LogLevel, LogOutput: redactor,
 		DisableClientRoutes: true, BlockInbound: true, BlockLANAccess: true,
@@ -123,7 +142,7 @@ func run() (runErr error) {
 	defer stopSignal()
 	startCtx, cancelStart := context.WithTimeout(ctx, startup)
 	defer cancelStart()
-	log.Printf("connecting and authenticating to management with configured setup key")
+	log.Printf("startup stage: connecting and authenticating to management")
 	if err := client.Start(startCtx); err != nil {
 		return fmt.Errorf("start embedded client: %w", err)
 	}

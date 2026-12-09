@@ -1,6 +1,6 @@
 # NetBird for PS5
 
-Experimental, unofficial NetBird connectivity for **jailbroken PlayStation 5** consoles. This project is in the **research and bootstrap stage**. A Go runtime and networking probe has run on PS5 firmware 13.60; an experimental NetBird client ELF is now available for manual hardware testing; registration and connectivity remain unverified on the console.
+Experimental, unofficial NetBird connectivity for **jailbroken PlayStation 5** consoles. This project is in the **research and bootstrap stage**. The first embedded client ELF ran on firmware 13.60 through management authentication, then crashed while collecting FreeBSD system information. An updated ELF is ready for another manual hardware test; registration and connectivity remain unverified.
 
 This is not affiliated with Sony or NetBird. Do not run unreviewed privileged payloads on a console.
 
@@ -13,7 +13,7 @@ This is **not intended to be a system-wide VPN**. Games, PSN and system applicat
 ## Initial milestones
 
 - [x] **M0: Platform probe.** A minimal PS5 ELF has initialized the patched Go runtime on hardware and exited. Networking validation continues with the updated probe.
-- [ ] **M1: NetBird startup.** The embedded client cross-compiles without CGO or a TUN; management/signalling startup and peer registration await hardware testing.
+- [ ] **M1: NetBird startup.** The embedded client cross-compiles without CGO or a TUN; management authentication was reached on hardware; registration, signalling and engine startup remain unverified.
 - [ ] **M2: Enrollment and persistence.** Register with a setup key or supported login flow and persist peer identity under `/data/netbird`.
 - [ ] **M3: Inbound TCP forwarding.** Make an explicitly allowlisted PS5 TCP service accessible over the overlay; validate access policy, isolation and cleanup.
 - [ ] **M4: UDP and outbound forwards.** Add Remote Play/streaming UDP forwarding and local PS5-to-peer services.
@@ -54,7 +54,7 @@ NetBird's [embedded client](https://github.com/netbirdio/netbird/tree/main/clien
 
 ## Status
 
-The patched Go 1.27.1 toolchain, PS5 Payload SDK v0.43 and PS5 Tailscale launcher are installed locally. A runtime probe and networking tests ran on firmware 13.60. Cryptographic randomness, interface enumeration, UDP loopback, outbound TCP, DNS, HTTPS/TLS, goroutines and garbage collection passed; the original TCP loopback test was intermittent (2/5 runs). The updated 20-iteration PING/PONG/ACK probe passed six consecutive hardware executions on firmware 13.60: 120/120 TCP round trips, 162/162 total tests, zero failures. Safe scheduling class 3/767 and TLS using `/data/netbird/ca-certificates.crt` also worked consistently. The known-working M0 payload is preserved at `out/netbird-probe-m0-working.elf`. See [architecture and test notes](docs/ARCHITECTURE.md).
+The patched Go 1.27.1 toolchain, PS5 Payload SDK v0.43 and PS5 Tailscale launcher are installed locally. A runtime probe and networking tests ran on firmware 13.60. Cryptographic randomness, interface enumeration, UDP loopback, outbound TCP, DNS, HTTPS/TLS, goroutines and garbage collection passed; the original TCP loopback test was intermittent (2/5 runs). The updated 20-iteration PING/PONG/ACK probe passed six consecutive hardware executions on firmware 13.60: 120/120 TCP round trips, 162/162 total tests, zero failures. Safe scheduling class 3/767 and TLS using `/data/netbird/ca-certificates.crt` also worked consistently. The known-working M0 payload is preserved at `out/netbird-probe-m0-working.elf`; the first client ELF is backed up at `out/netbird-ps5-first-hardware.elf`. See [architecture and test notes](docs/ARCHITECTURE.md).
 
 
 ## Experimental NetBird payload
@@ -62,8 +62,7 @@ The patched Go 1.27.1 toolchain, PS5 Payload SDK v0.43 and PS5 Tailscale launche
 `./scripts/build-netbird-ps5.sh` builds `out/netbird-ps5.elf` separately from
 the tested networking probe. It uses NetBird's `client/embed` userspace
 WireGuard/netstack mode, keeps a fixed low scheduling priority and exits after
-a bounded diagnostic session. **Compilation is verified; PS5 NetBird runtime
-and authentication have not yet been tested.** See
+a bounded diagnostic session. The first hardware run reached management authentication. The PS5 system information fix still needs hardware validation. See
 [architecture and test notes](docs/ARCHITECTURE.md) for the dependency patch,
 known risks and test procedure.
 
@@ -73,5 +72,5 @@ bundle at `/data/netbird/ca-certificates.crt`. The payload writes NetBird's peer
 identity to `/data/netbird/peer.json`, runtime state to
 `/data/netbird/state.json`, and diagnostics to `/data/netbird/netbird-ps5.log`.
 The launcher writes `/data/netbird/launcher.log`. All these paths are excluded
-from Git. A setup key is needed for the first registration; the same persisted
-identity is reused on later starts.
+from Git. A setup key is needed for first registration. With a valid `peer.json`,
+`setup_key` may be omitted or empty. Keep `peer.json` and `state.json` intact.

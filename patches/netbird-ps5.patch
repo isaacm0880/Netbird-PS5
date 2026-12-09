@@ -1,0 +1,126 @@
+--- a/client/embed/embed.go
++++ b/client/embed/embed.go
+@@ -298,0 +299,13 @@
++	authCtx, cancelAuth := context.WithCancel(ctx)
++	authDone := make(chan struct{})
++	go func() {
++		select {
++		case <-startCtx.Done():
++			cancelAuth()
++		case <-authDone:
++		}
++	}()
++	defer func() {
++		close(authDone)
++		cancelAuth()
++	}()
+@@ -300 +313 @@
+-	authClient, err := auth.NewAuth(ctx, c.config.PrivateKey, c.config.ManagementURL, c.config)
++	authClient, err := auth.NewAuth(authCtx, c.config.PrivateKey, c.config.ManagementURL, c.config)
+@@ -306 +319 @@
+-	if err, _ := authClient.Login(ctx, c.setupKey, c.jwtToken); err != nil {
++	if err, _ := authClient.Login(authCtx, c.setupKey, c.jwtToken); err != nil {
+@@ -307,0 +321,3 @@
++	}
++	if err := startCtx.Err(); err != nil {
++		return err
+--- a/client/system/info_freebsd.go
++++ b/client/system/info_freebsd.go
+@@ -1 +1 @@
+-//go:build freebsd
++//go:build freebsd && !ps5
+--- a/client/system/info_ps5.go
++++ b/client/system/info_ps5.go
+@@ -0,0 +1,12 @@
++//go:build freebsd && ps5
++
++package system
++
++import "context"
++
++// UpdateStaticInfoAsync is unnecessary for the fixed PS5 platform metadata.
++func UpdateStaticInfoAsync() {}
++
++func GetInfo(ctx context.Context) *Info {
++	return ps5Info(ctx, networkAddresses)
++}
+--- a/client/system/info_ps5_common.go
++++ b/client/system/info_ps5_common.go
+@@ -0,0 +1,40 @@
++//go:build ps5
++
++package system
++
++import (
++	"context"
++	"os"
++	"runtime"
++	"strings"
++
++	log "github.com/sirupsen/logrus"
++
++	"github.com/netbirdio/netbird/version"
++)
++
++func ps5Info(ctx context.Context, addresses func() ([]NetworkAddress, error)) *Info {
++	name := strings.TrimSpace(extractDeviceName(ctx, "PS5"))
++	if name == "" {
++		name = "PS5"
++	}
++	addrs, err := addresses()
++	if err != nil {
++		log.Warnf("failed to discover network addresses: %s", err)
++	}
++	firmware := strings.TrimSpace(os.Getenv("PS5_FIRMWARE"))
++	return &Info{
++		GoOS:             runtime.GOOS,
++		Kernel:           "FreeBSD",
++		Platform:         runtime.GOARCH,
++		OS:               "FreeBSD",
++		OSVersion:        firmware,
++		KernelVersion:    firmware,
++		Hostname:         name,
++		CPUs:             runtime.NumCPU(),
++		NetbirdVersion:   version.NetbirdVersion(),
++		UIVersion:        extractUserAgent(ctx),
++		NetworkAddresses: addrs,
++		Environment:      Environment{Platform: "PS5"},
++	}
++}
+--- a/client/system/info_ps5_common_test.go
++++ b/client/system/info_ps5_common_test.go
+@@ -0,0 +1,34 @@
++//go:build ps5
++
++package system
++
++import (
++	"context"
++	"errors"
++	"os"
++	"runtime"
++	"testing"
++)
++
++func TestPS5InfoWithoutSystemUtilitiesOrReleaseFile(t *testing.T) {
++	t.Setenv("PATH", t.TempDir())
++	t.Setenv("PS5_FIRMWARE", "13.60")
++	ctx := context.WithValue(context.Background(), DeviceNameCtxKey, "Console")
++	info := ps5Info(ctx, func() ([]NetworkAddress, error) { return nil, nil })
++	if info.Hostname != "Console" || info.Environment.Platform != "PS5" || info.OS != "FreeBSD" || info.OSVersion != "13.60" || info.Platform != runtime.GOARCH {
++		t.Fatalf("unexpected PS5 metadata: %+v", info)
++	}
++}
++
++func TestPS5InfoMalformedOrMissingDetails(t *testing.T) {
++	t.Setenv("PS5_FIRMWARE", "")
++	ctx := context.WithValue(context.Background(), DeviceNameCtxKey, " \t")
++	info := ps5Info(ctx, func() ([]NetworkAddress, error) { return nil, errors.New("unsupported interface syscall") })
++	if info.Hostname != "PS5" || info.OSVersion != "" || info.KernelVersion != "" || len(info.NetworkAddresses) != 0 {
++		t.Fatalf("unexpected fallback metadata: %+v", info)
++	}
++	if err := os.Unsetenv("PS5_FIRMWARE"); err != nil {
++		t.Fatal(err)
++	}
++	_ = ps5Info(context.Background(), func() ([]NetworkAddress, error) { return nil, nil })
++}

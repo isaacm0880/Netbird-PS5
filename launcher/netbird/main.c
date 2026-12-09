@@ -131,6 +131,8 @@ int
 main(int argc, char **argv) {
   pid_t pid = getpid();
   intptr_t rootvnode;
+  unsigned firmware = kernel_get_fw_version();
+  char firmware_env[32];
 
   sceKernelSetProcessName(PROCESS_NAME);
 
@@ -165,7 +167,15 @@ main(int argc, char **argv) {
   mkdir("/data/netbird", 0700);
   mkdir("/data/netbird/tmp", 0700);
 
-  static char *envp[] = {
+  /* The SDK API already used by report_begin supplies the actual console
+   * firmware. Leave the field absent if it cannot be read. */
+  if (firmware) {
+    snprintf(firmware_env, sizeof(firmware_env), "PS5_FIRMWARE=%x.%02x", firmware >> 24, (firmware >> 16) & 0xff);
+  } else {
+    firmware_env[0] = '\0';
+  }
+
+  char *envp[] = {
       "HOME=/data/netbird",
       "TMPDIR=/data/netbird/tmp",
       "GOMAXPROCS=" GO_MAXPROCS,
@@ -173,6 +183,8 @@ main(int argc, char **argv) {
       "GODEBUG=" GO_DEBUG,
 #endif
       "PS5=1",
+      firmware_env,
+      "GOTRACEBACK=all",
       0,
   };
 

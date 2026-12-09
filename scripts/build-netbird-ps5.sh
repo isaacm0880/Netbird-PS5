@@ -20,6 +20,7 @@ chmod +x "$LINKER_DIR/prospero-lld"
 export PATH="$LINKER_DIR:$PATH"
 
 "$ROOT/scripts/prepare-wgctrl.sh"
+"$ROOT/scripts/prepare-netbird.sh"
 echo 'Building NetBird Go PIE...'
 (cd "$ROOT/cmd/netbird-ps5" && env GOROOT="$GOROOT_PS5" GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local GOCACHE="$ROOT/.gocache" GOTMPDIR="$ROOT/.gotmp" "$GOROOT_PS5/bin/go" build -tags ps5 -buildmode=pie -trimpath -ldflags='-s -w' -o "$OUT/netbird-ps5.bin" .)
 echo 'Building PS5 ELF...'
