@@ -91,6 +91,9 @@ took 14.771 seconds; mapping/relocation took 18 ms and the service was active
 at elapsed_ms=1572. Connected, duplicate and shutdown notifications and
 automatic network recovery have since worked on hardware. Long-term
 stability and the cause of a large echo transfer stall remain unverified.
+The next build adds an early native startup notification and debounced
+connection-loss/recovery notifications; those new pop-ups still need PS5
+testing.
 
 Create a local configuration from `cmd/netbird-ps5/config.example.json` and
 upload it to `/data/netbird/config.json` with mode `0600`. Keep the existing CA

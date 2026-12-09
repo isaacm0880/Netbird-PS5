@@ -5,6 +5,7 @@
   "log_level": "info",
   "mode": "diagnostic",
   "notifications": true,
+  "notification_loss_after": "20s",
   "startup_timeout": "90s",
   "diagnostic_duration": "60s",
   "tcp_forwards": [],

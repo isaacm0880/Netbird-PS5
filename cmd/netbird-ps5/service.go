@@ -23,6 +23,34 @@ var processStarted = time.Now()
 
 type offlineTracker struct{ since time.Time }
 
+type connectivityNotice struct {
+	wasConnected bool
+	lostSince    time.Time
+	lossShown    bool
+}
+
+func (n *connectivityNotice) Observe(connected bool, now time.Time, after time.Duration) (lost, restored bool) {
+	if connected {
+		restored = n.lossShown
+		n.wasConnected = true
+		n.lostSince = time.Time{}
+		n.lossShown = false
+		return false, restored
+	}
+	if !n.wasConnected || n.lossShown {
+		return false, false
+	}
+	if n.lostSince.IsZero() {
+		n.lostSince = now
+		return false, false
+	}
+	if now.Sub(n.lostSince) < after {
+		return false, false
+	}
+	n.lossShown = true
+	return true, false
+}
+
 func (t *offlineTracker) Observe(connected bool, now time.Time, after time.Duration) bool {
 	if connected {
 		t.since = time.Time{}
@@ -93,6 +121,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	var mgmConnections, signalConnections uint64
 	senderDetached := false
 	connectedNotificationSent := false
+	var notice connectivityNotice
 	defer func() {
 		if ctx.Err() != nil && connectedNotificationSent {
 			notifyBestEffort(cfg.notificationsEnabled(), "disconnected", "NetBird disconnected")
@@ -148,7 +177,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			closeSender()
 			senderDetached = true
 		}
-		restart := monitorService(ctx, client, manager, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent)
+		restart := monitorService(ctx, client, manager, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice)
 		manager.Stop()
 		forwardStats = manager.stats
 		if err := stopClient(client); err != nil {
@@ -168,7 +197,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	return nil
 }
 
-func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool) bool {
+func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice) bool {
 	testCtx, stopTests := context.WithCancel(ctx)
 	var testWG sync.WaitGroup
 	var testActive atomic.Bool
@@ -193,8 +222,18 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 			log.Printf("service shutdown requested: %v", ctx.Err())
 			return false
 		case <-statusTick.C:
+			if ctx.Err() != nil {
+				return false
+			}
 			status := client.SnapshotStatus()
 			mgm, signal := status.ManagementState.Connected, status.SignalState.Connected
+			if lost, restored := notice.Observe(mgm && signal, time.Now(), cfg.runtime.notificationLossAfter); lost {
+				log.Printf("connection notification: sustained loss for %s", cfg.runtime.notificationLossAfter)
+				notifyBestEffort(cfg.notificationsEnabled(), "connection_lost", "NetBird — Connection lost. Reconnecting...")
+			} else if restored {
+				log.Printf("connection notification: connectivity restored")
+				notifyBestEffort(cfg.notificationsEnabled(), "reconnected", "NetBird — Reconnected")
+			}
 			if !*connectedNotificationSent {
 				state := fmt.Sprintf("management=%t signalling=%t assigned_ip=%s", mgm, signal, status.LocalPeerState.IP)
 				if state != lastNotificationState {

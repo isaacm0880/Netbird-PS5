@@ -295,6 +295,18 @@ same request layout to `/dev/notification0` for confirmed connection, Go
 startup failure and intentional service shutdown. Connected is shown once per
 service lifetime after management is connected and a valid
 assigned NetBird IP is available. Automatic reconnects do not repeat it.
+After acquiring the native lock, the launcher also shows `NetBird —
+Starting...` before mapping Go. A duplicate exits before this point and keeps
+its duplicate notification. Once management and signalling have both been
+seen connected, a continuous outage of `notification_loss_after` (default
+20 seconds) shows a single connection-lost notification. Restoration shows
+one reconnected notification. Short interruptions and the initial login are
+silent. Intentional shutdown cancels the monitor and does not generate a
+connection-lost notification. The notice state survives an embedded-client
+restart so retries do not repeat the loss notification. This implements
+[issue #2](https://github.com/isaacm0880/Netbird-PS5/issues/2), including
+its later network-loss comment. Payload Manager delays before native entry
+cannot be covered by the payload.
 Notification errors are logged and ignored. The request layout follows the
 local upstream PS5 Tailscale implementation and retains its attribution.
 These pop-ups have not yet been tested on PS5 hardware.
@@ -394,6 +406,7 @@ Existing configurations keep diagnostic mode and have no listeners.
 | `management_url`, `setup_key`, `hostname`, `log_level` | existing values; hostname `PS5` | Existing enrollment and logging options. |
 | `mode` | `diagnostic` | `diagnostic` or `service`. |
 | `notifications` | `true` | Best-effort PS5 connection, duplicate, startup failure and intentional shutdown pop-ups. |
+| `notification_loss_after` | `20s` | Sustained management/signalling outage before one loss notification; 10s–10m. |
 | `startup_timeout`, `diagnostic_duration` | `90s`, `60s` | Startup cap (at most 120s) and diagnostic session cap (at most 90s). |
 | `tcp_forwards` | `[]` | Up to 16 `{name,netbird_port,local_address,max_connections}` entries. |
 | `echo` | disabled | `{enabled,port,max_connections}` overlay echo listener. |

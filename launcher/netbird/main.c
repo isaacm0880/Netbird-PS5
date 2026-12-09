@@ -234,6 +234,8 @@ main(int argc, char **argv) {
              watchdog_read_fd, watchdog_fd, GOLOAD_WATCHDOG);
 #endif
 
+  ps5_notify("startup", "NetBird — Starting...");
+
   mkdir("/data/netbird/tmp", 0700);
 
   /* The SDK API already used by report_begin supplies the actual console

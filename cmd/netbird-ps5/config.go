@@ -27,6 +27,7 @@ type config struct {
 	LogLevel              string             `json:"log_level"`
 	Mode                  string             `json:"mode"`
 	Notifications         *bool              `json:"notifications"`
+	NotificationLossAfter string             `json:"notification_loss_after"`
 	StartupTimeout        string             `json:"startup_timeout"`
 	DiagnosticDuration    string             `json:"diagnostic_duration"`
 	TCPForwards           []forwardConfig    `json:"tcp_forwards"`
@@ -69,6 +70,7 @@ type outboundTestConfig struct {
 type runtimeOptions struct {
 	connectTimeout, idleTimeout                    time.Duration
 	reconnectInitial, reconnectMax, reconnectAfter time.Duration
+	notificationLossAfter                          time.Duration
 	resourceInterval, outboundInterval             time.Duration
 }
 
@@ -225,6 +227,9 @@ func (cfg *config) validateRuntime() error {
 		return err
 	}
 	if r.reconnectAfter, err = durationOption(&cfg.ReconnectAfter, "2m", 30*time.Second, 30*time.Minute); err != nil {
+		return err
+	}
+	if r.notificationLossAfter, err = durationOption(&cfg.NotificationLossAfter, "20s", 10*time.Second, 10*time.Minute); err != nil {
 		return err
 	}
 	if r.resourceInterval, err = durationOption(&cfg.ResourceInterval, "30s", 5*time.Second, 10*time.Minute); err != nil {
