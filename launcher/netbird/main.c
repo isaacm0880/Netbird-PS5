@@ -2,7 +2,10 @@
  * embedded Go program. Build with -DGO_IMAGE="path/to/program.bin". */
 
 #include <stdint.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <signal.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -12,6 +15,7 @@
 #include <ps5/kernel.h>
 
 #include "goload.h"
+#include "instance_lock.h"
 #include "report.h"
 
 #ifndef GO_IMAGE
@@ -92,37 +96,55 @@ leave_realtime_class(void) {
 
 #ifdef GOLOAD_WATCHDOG
 #include <pthread.h>
-#include <signal.h>
 
-/* Test builds only: kill the process after a fixed time, from a thread the Go
- * scheduler knows nothing about, so that a hung test cannot outlive its
- * welcome. */
+static int watchdog_read_fd = -1;
+
+/* The Go program disarms this after its first bounded startup attempt.
+ * A stuck startup remains bounded; a healthy service can then run forever. */
 static void *
 watchdog_main(void *arg) {
-  sleep(GOLOAD_WATCHDOG);
-  static const char msg[] = "launcher: watchdog expired, killing the process\n";
+  (void)arg;
+  for (unsigned i = 0; i < GOLOAD_WATCHDOG; i++) {
+    char byte;
+    if (read(watchdog_read_fd, &byte, 1) == 1) {
+      close(watchdog_read_fd);
+      return 0;
+    }
+    sleep(1);
+  }
+  static const char msg[] = "launcher: startup watchdog expired, killing the process\n";
   write(2, msg, sizeof(msg) - 1);
   kill(getpid(), SIGKILL);
   return 0;
 }
 
 static int
-start_watchdog(void) {
+start_watchdog(int *write_fd) {
   sigset_t all, old;
   pthread_t thread;
+  int pipefd[2];
+
+  if (pipe(pipefd)) return -1;
+  if (fcntl(pipefd[0], F_SETFL, O_NONBLOCK) < 0) {
+    close(pipefd[0]); close(pipefd[1]); return -1;
+  }
+  watchdog_read_fd = pipefd[0];
 
   /* The thread must never run a Go signal handler, so it starts with every
    * signal blocked. */
   sigfillset(&all);
   if (pthread_sigmask(SIG_SETMASK, &all, &old)) {
+    close(pipefd[0]); close(pipefd[1]);
     return -1;
   }
   int err = pthread_create(&thread, 0, watchdog_main, 0);
   pthread_sigmask(SIG_SETMASK, &old, 0);
   if (err) {
+    close(pipefd[0]); close(pipefd[1]);
     return -1;
   }
   pthread_detach(thread);
+  *write_fd = pipefd[1];
   return 0;
 }
 #endif
@@ -133,8 +155,12 @@ main(int argc, char **argv) {
   intptr_t rootvnode;
   unsigned firmware = kernel_get_fw_version();
   char firmware_env[32];
+  char watchdog_env[32] = "";
+  int watchdog_fd = -1;
+  char lock_message[160];
 
   sceKernelSetProcessName(PROCESS_NAME);
+  signal(SIGPIPE, SIG_IGN);
 
   /* Run as root outside the sandbox so /data and the network are reachable. */
   if ((rootvnode = kernel_get_root_vnode())) {
@@ -157,14 +183,23 @@ main(int argc, char **argv) {
     return 1;
   }
 
+  mkdir("/data/netbird", 0700);
+  int lock_fd = instance_lock_acquire("/data/netbird/netbird.lock", lock_message, sizeof(lock_message));
+  if (lock_fd < 0) {
+    report_fail("%s", lock_message);
+    return 1;
+  }
+  report_rotate_if_needed();
+  report_log("%s", lock_message);
+
 #ifdef GOLOAD_WATCHDOG
-  if (start_watchdog()) {
+  if (start_watchdog(&watchdog_fd)) {
     report_fail("launcher: could not start watchdog; not starting Go");
     return 1;
   }
+  snprintf(watchdog_env, sizeof(watchdog_env), "PS5_WATCHDOG_FD=%d", watchdog_fd);
 #endif
 
-  mkdir("/data/netbird", 0700);
   mkdir("/data/netbird/tmp", 0700);
 
   /* The SDK API already used by report_begin supplies the actual console
@@ -184,9 +219,13 @@ main(int argc, char **argv) {
 #endif
       "PS5=1",
       firmware_env,
+      watchdog_env,
       "GOTRACEBACK=all",
       0,
   };
 
-  return goload_run(go_image, (size_t)(go_image_end - go_image), argv, envp);
+  int result = goload_run(go_image, (size_t)(go_image_end - go_image), argv, envp);
+  if (watchdog_fd >= 0) close(watchdog_fd);
+  close(lock_fd);
+  return result;
 }

@@ -14,19 +14,21 @@
 #include "report.h"
 
 #define DATA_DIR "/data/netbird"
-/* The log is started afresh once it has grown past this. */
-#define LOG_MAX_SIZE (64 * 1024)
+#define LOG_MAX_SIZE (1024 * 1024)
 
 static int
 log_open(void) {
-  struct stat st;
-  int flags = O_WRONLY | O_CREAT | O_APPEND;
-
   mkdir(DATA_DIR, 0700);
+  return open(LAUNCHER_LOG, O_WRONLY | O_CREAT | O_APPEND, 0600);
+}
+
+/* Only the lock owner rotates the launcher log. A duplicate must never
+ * truncate a live service's diagnostics. */
+void report_rotate_if_needed(void) {
+  struct stat st;
   if (!stat(LAUNCHER_LOG, &st) && st.st_size > LOG_MAX_SIZE) {
-    flags |= O_TRUNC;
+    rename(LAUNCHER_LOG, LAUNCHER_LOG ".1");
   }
-  return open(LAUNCHER_LOG, flags, 0600);
 }
 
 static void

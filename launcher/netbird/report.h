@@ -8,6 +8,9 @@
 /* Starts a new entry in the launcher log. */
 void report_begin(void);
 
+/* Rotate the log after acquiring the instance lock. */
+void report_rotate_if_needed(void);
+
 /* Writes a line to the launcher log and to whoever sent the payload. */
 void report_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

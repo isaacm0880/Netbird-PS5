@@ -32,7 +32,7 @@ env SCE_PROSPERO_SDK_DIR="$SDK" clang --start-no-unused-arguments \
   '-DPROCESS_NAME="netbird-ps5.elf"' \
   -DGOLOAD_DEBUG -DGOLOAD_WATCHDOG=240 \
   -o "$OUT/netbird-ps5.elf" \
-  "$LAUNCHER/main.c" "$LAUNCHER/goload.c" "$LAUNCHER/report.c" \
+  "$LAUNCHER/main.c" "$LAUNCHER/goload.c" "$LAUNCHER/report.c" "$LAUNCHER/instance_lock.c" \
   --start-no-unused-arguments --sysroot "$SDK" '-Wl,--hash-style=gnu' \
   -lkernel_web -lSceLibcInternal -lSceNet --end-no-unused-arguments
 echo "Built: $OUT/netbird-ps5.elf"
