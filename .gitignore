@@ -25,6 +25,8 @@
 *.sig
 *.exe
 *.log
+__pycache__/
+*.pyc
 
 # Editor and OS
 .idea/
