@@ -32,6 +32,8 @@ type config struct {
 	StartupTimeout        string             `json:"startup_timeout"`
 	DiagnosticDuration    string             `json:"diagnostic_duration"`
 	TCPForwards           []forwardConfig    `json:"tcp_forwards"`
+	UDPForwards           []udpForwardConfig `json:"udp_forwards"`
+	GlobalUDPSessionLimit int                `json:"global_udp_session_limit"`
 	Echo                  echoConfig         `json:"echo"`
 	OutboundTest          outboundTestConfig `json:"outbound_test"`
 	GlobalConnectionLimit int                `json:"global_connection_limit"`
@@ -73,6 +75,15 @@ type echoConfig struct {
 	Enabled        bool `json:"enabled"`
 	Port           int  `json:"port"`
 	MaxConnections int  `json:"max_connections"`
+}
+
+type udpForwardConfig struct {
+	Name         string `json:"name"`
+	NetbirdPort  int    `json:"netbird_port"`
+	LocalAddress string `json:"local_address"`
+	MaxSessions  int    `json:"max_sessions"`
+	IdleTimeout  string `json:"idle_timeout"`
+	idleTimeout  time.Duration
 }
 
 type outboundTestConfig struct {
@@ -216,6 +227,12 @@ func (cfg *config) validateRuntime() error {
 	if cfg.GlobalConnectionLimit < 1 || cfg.GlobalConnectionLimit > 256 {
 		return errors.New("global_connection_limit must be 1..256")
 	}
+	if cfg.GlobalUDPSessionLimit == 0 {
+		cfg.GlobalUDPSessionLimit = 64
+	}
+	if cfg.GlobalUDPSessionLimit < 1 || cfg.GlobalUDPSessionLimit > 256 {
+		return errors.New("global_udp_session_limit must be 1..256")
+	}
 	if cfg.LogMaxBytes == 0 {
 		cfg.LogMaxBytes = 1 << 20
 	}
@@ -291,6 +308,39 @@ func (cfg *config) validateRuntime() error {
 		}
 		if f.idleTimeout, err = durationOption(&f.IdleTimeout, cfg.IdleTimeout, time.Second, 10*time.Minute); err != nil {
 			return fmt.Errorf("tcp_forwards[%d] idle_timeout: %w", i, err)
+		}
+	}
+	if len(cfg.UDPForwards) > 16 {
+		return errors.New("at most 16 udp_forwards are allowed")
+	}
+	udpPorts := make(map[int]bool)
+	for i := range cfg.UDPForwards {
+		f := &cfg.UDPForwards[i]
+		if !validPort(f.NetbirdPort) || udpPorts[f.NetbirdPort] {
+			return fmt.Errorf("udp_forwards[%d]: invalid or duplicate netbird_port", i)
+		}
+		udpPorts[f.NetbirdPort] = true
+		if f.Name == "" {
+			f.Name = fmt.Sprintf("udp-%d", f.NetbirdPort)
+		}
+		if len(f.Name) > 40 || strings.ContainsAny(f.Name, "\r\n\t") || names[f.Name] || f.Name == "echo" {
+			return fmt.Errorf("udp_forwards[%d]: duplicate or unsafe name", i)
+		}
+		names[f.Name] = true
+		if err := validateLocalAddress(f.LocalAddress); err != nil {
+			return fmt.Errorf("udp_forwards[%d]: %w", i, err)
+		}
+		if f.MaxSessions == 0 {
+			f.MaxSessions = 16
+			if f.MaxSessions > cfg.GlobalUDPSessionLimit {
+				f.MaxSessions = cfg.GlobalUDPSessionLimit
+			}
+		}
+		if f.MaxSessions < 1 || f.MaxSessions > cfg.GlobalUDPSessionLimit {
+			return fmt.Errorf("udp_forwards[%d]: max_sessions exceeds global limit", i)
+		}
+		if f.idleTimeout, err = durationOption(&f.IdleTimeout, "30s", 5*time.Second, 10*time.Minute); err != nil {
+			return fmt.Errorf("udp_forwards[%d] idle_timeout: %w", i, err)
 		}
 	}
 	if cfg.Echo.Enabled {

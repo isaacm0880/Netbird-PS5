@@ -120,10 +120,11 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	firstAttempt := true
 	var starts, restarts uint64
 	forwardStats := make(map[string]*forwardCounters)
+	udpStats := make(map[string]*udpCounters)
 	var mgmConnections, signalConnections uint64
 	senderDetached := false
 	connectedNotificationSent := false
-	engineInboundAllowed := len(cfg.TCPForwards) != 0 || cfg.Echo.Enabled
+	engineInboundAllowed := len(cfg.TCPForwards) != 0 || len(cfg.UDPForwards) != 0 || cfg.Echo.Enabled
 	var notice connectivityNotice
 	defer func() {
 		if ctx.Err() != nil && connectedNotificationSent {
@@ -175,14 +176,24 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			}
 			return fmt.Errorf("start overlay listeners: %w", err)
 		}
+		udp := newUDPForwardManager(ctx, cfg, client.ListenUDP, udpStats)
+		if err := udp.Start(cfg); err != nil {
+			manager.Stop()
+			if stopErr := stopClient(client); stopErr != nil {
+				return fmt.Errorf("start UDP listeners: %v; stop client: %w", err, stopErr)
+			}
+			return fmt.Errorf("start UDP listeners: %w", err)
+		}
 		log.Printf("persistent service active: pid=%d starts=%d restarts=%d", os.Getpid(), starts, restarts)
 		startupReport("stage=service_active complete starts=%d", starts)
 		if !senderDetached {
 			closeSender()
 			senderDetached = true
 		}
-		restart := monitorService(ctx, client, manager, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice, reloads)
+		restart := monitorService(ctx, client, manager, udp, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice, reloads)
 		cfg = manager.config
+		udp.Stop()
+		udpStats = udp.stats
 		manager.Stop()
 		forwardStats = manager.stats
 		if err := stopClient(client); err != nil {
@@ -202,7 +213,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	return nil
 }
 
-func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice, reloads <-chan os.Signal) bool {
+func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, udp *udpForwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice, reloads <-chan os.Signal) bool {
 	testCtx, stopTests := context.WithCancel(ctx)
 	var testWG sync.WaitGroup
 	var testActive atomic.Bool
@@ -300,6 +311,9 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 				toLocal += bIn
 				toPeer += bOut
 				log.Printf("forward stats: name=%s active=%d connections=%d rejected=%d bytes_to_local=%d bytes_to_peer=%d", name, a, n, r, bIn, bOut)
+			}
+			for name, c := range udp.stats {
+				log.Printf("UDP forward stats: name=%s active_sessions=%d sessions=%d rejected=%d bytes_to_local=%d bytes_to_peer=%d", name, c.active.Load(), c.sessions.Load(), c.rejected.Load(), c.bytesToLocal.Load(), c.bytesToPeer.Load())
 			}
 			log.Printf("resource stats: pid=%d uptime=%s go_heap_alloc=%d go_heap_sys=%d go_goroutines=%d active_forward_connections=%d forward_connections=%d rejected_connections=%d bytes_to_local=%d bytes_to_peer=%d connected_peers=%d relays=%d mgm_connections=%d signal_connections=%d starts=%d restarts=%d", os.Getpid(), time.Since(started).Round(time.Second), mem.HeapAlloc, mem.HeapSys, runtime.NumGoroutine(), active, connections, rejected, toLocal, toPeer, connected, len(status.Relays), *mgmConnections, *signalConnections, starts, restarts)
 			boundLauncherLog(dataDir+"/launcher.log", 1<<20)

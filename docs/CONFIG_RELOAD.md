@@ -14,7 +14,8 @@ rule closes its listener; existing accepted connections can finish. The
 global connection limit still applies across all rules.
 
 Changing management identity, hostname, mode, notification policy, logging,
-timeouts, outbound tests, global connection limit, or other settings requires
+timeouts, outbound tests, UDP forwarding rules, UDP session limits, global TCP
+connection limit, or other settings requires
 a full service restart. The reload is rejected and logged; it never restarts
 the engine or rewrites `peer.json` or `state.json`. An engine initially started
 with no inbound listeners has `BlockInbound=true`; enabling the first inbound

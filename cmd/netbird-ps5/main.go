@@ -229,7 +229,7 @@ func run() (runErr error) {
 		DeviceName: cfg.Hostname, SetupKey: cfg.SetupKey, PrivateKey: privateKey, ManagementURL: cfg.ManagementURL,
 		ConfigPath: dataDir + "/peer.json", StatePath: dataDir + "/state.json",
 		LogLevel: cfg.LogLevel, LogOutput: redactor,
-		DisableClientRoutes: true, BlockInbound: len(cfg.TCPForwards) == 0 && !cfg.Echo.Enabled, BlockLANAccess: true,
+		DisableClientRoutes: true, BlockInbound: len(cfg.TCPForwards) == 0 && len(cfg.UDPForwards) == 0 && !cfg.Echo.Enabled, BlockLANAccess: true,
 		DisableSSHServer: true,
 	})
 	if err != nil {
@@ -276,6 +276,11 @@ func runDiagnostic(ctx context.Context, client *embed.Client, cfg config, startu
 		return err
 	}
 	defer manager.Stop()
+	udp := newUDPForwardManager(ctx, cfg, client.ListenUDP, nil)
+	if err := udp.Start(cfg); err != nil {
+		return err
+	}
+	defer udp.Stop()
 	testCtx, stopTests := context.WithCancel(ctx)
 	var testWG sync.WaitGroup
 	var testActive atomic.Bool

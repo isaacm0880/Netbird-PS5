@@ -121,3 +121,7 @@ In persistent service mode, edits to `tcp_forwards` and `echo` are validated
 and applied within 10 seconds without restarting the engine. Unchanged
 connections continue. Other settings need a service restart. See
 [configuration reload](docs/CONFIG_RELOAD.md) for rollback and test steps.
+
+Optional [UDP forwarding](docs/UDP_FORWARDING.md) uses explicit overlay
+listeners and bounded, idle-expiring source sessions. It remains untested on
+PS5 hardware and requires a service restart when its rules change.
