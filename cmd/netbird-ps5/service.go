@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -124,7 +127,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	var mgmConnections, signalConnections uint64
 	senderDetached := false
 	connectedNotificationSent := false
-	engineInboundAllowed := len(cfg.TCPForwards) != 0 || len(cfg.UDPForwards) != 0 || cfg.Echo.Enabled
+	engineInboundAllowed := len(cfg.TCPForwards) != 0 || len(cfg.UDPForwards) != 0 || cfg.Echo.Enabled || cfg.Web.Enabled
 	var notice connectivityNotice
 	defer func() {
 		if ctx.Err() != nil && connectedNotificationSent {
@@ -184,14 +187,28 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			}
 			return fmt.Errorf("start UDP listeners: %w", err)
 		}
+		webRequests := make(chan webRequest)
+		webCtx, stopWeb := context.WithCancel(ctx)
+		web, err := startWeb(webCtx, cfg, client.ListenTCP, webRequests, dataDir+"/web-token")
+		if err != nil {
+			stopWeb()
+			udp.Stop()
+			manager.Stop()
+			if stopErr := stopClient(client); stopErr != nil {
+				return fmt.Errorf("start web: %v; stop client: %w", err, stopErr)
+			}
+			return fmt.Errorf("start web interface: %w", err)
+		}
 		log.Printf("persistent service active: pid=%d starts=%d restarts=%d", os.Getpid(), starts, restarts)
 		startupReport("stage=service_active complete starts=%d", starts)
 		if !senderDetached {
 			closeSender()
 			senderDetached = true
 		}
-		restart := monitorService(ctx, client, manager, udp, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice, reloads)
+		restart := monitorService(ctx, client, manager, udp, web, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice, reloads, webRequests)
 		cfg = manager.config
+		stopWeb()
+		web.Stop()
 		udp.Stop()
 		udpStats = udp.stats
 		manager.Stop()
@@ -213,7 +230,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	return nil
 }
 
-func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, udp *udpForwardManager, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice, reloads <-chan os.Signal) bool {
+func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, udp *udpForwardManager, web *webService, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice, reloads <-chan os.Signal, webRequests <-chan webRequest) bool {
 	testCtx, stopTests := context.WithCancel(ctx)
 	var testWG sync.WaitGroup
 	var testActive atomic.Bool
@@ -223,6 +240,7 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 	reloadTick := time.NewTicker(10 * time.Second)
 	defer reloadTick.Stop()
 	configHash, _ := configFingerprint(dataDir + "/config.json")
+	observedHash := configHash
 	resourceTick := time.NewTicker(cfg.runtime.resourceInterval)
 	defer resourceTick.Stop()
 	var outboundTick *time.Ticker
@@ -240,19 +258,30 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 		case <-ctx.Done():
 			log.Printf("service shutdown requested: %v", ctx.Err())
 			return false
+		case req := <-webRequests:
+			result := handleServiceWebRequest(client, manager, udp, web, req, &configHash)
+			req.reply <- result
+			cfg = manager.config
+			observedHash, _ = configFingerprint(dataDir + "/config.json")
 		case <-reloads:
 			if ctx.Err() != nil {
 				return false
 			}
-			reloadServiceConfig(manager, dataDir+"/config.json", "SIGHUP")
-			configHash, _ = configFingerprint(dataDir + "/config.json")
+			if err := reloadServiceConfig(manager, dataDir+"/config.json", "SIGHUP"); err == nil {
+				configHash, _ = configFingerprint(dataDir + "/config.json")
+			}
+			cfg = manager.config
+			observedHash, _ = configFingerprint(dataDir + "/config.json")
 		case <-reloadTick.C:
 			fingerprint, err := configFingerprint(dataDir + "/config.json")
 			if err != nil {
 				log.Printf("configuration reload check failed: %v", err)
-			} else if fingerprint != configHash {
-				configHash = fingerprint
-				reloadServiceConfig(manager, dataDir+"/config.json", "file change")
+			} else if fingerprint != observedHash {
+				observedHash = fingerprint
+				if err := reloadServiceConfig(manager, dataDir+"/config.json", "file change"); err == nil {
+					configHash = fingerprint
+				}
+				cfg = manager.config
 			}
 		case <-statusTick.C:
 			if ctx.Err() != nil {
@@ -345,6 +374,115 @@ func configFingerprint(path string) ([32]byte, error) {
 		return zero, fmt.Errorf("configuration exceeds 1 MiB")
 	}
 	return sha256.Sum256(data), nil
+}
+
+func handleServiceWebRequest(client *embed.Client, manager *forwardManager, udp *udpForwardManager, web *webService, req webRequest, configHash *[32]byte) webResponse {
+	switch req.action {
+	case "status":
+		status := client.SnapshotStatus()
+		view := webStatusView{PID: os.Getpid(), UptimeSeconds: int64(time.Since(processStarted).Seconds()), ManagementConnected: status.ManagementState.Connected, SignalConnected: status.SignalState.Connected, AssignedIP: status.LocalPeerState.IP, Peers: []webPeerView{}, Forwards: []webCounterView{}}
+		if web != nil {
+			view.WebConnections = web.limited.active.Load()
+		}
+		for _, p := range status.Peers {
+			view.Peers = append(view.Peers, webPeerView{Name: p.FQDN, IP: p.IP, Connected: p.ConnStatus == embed.PeerStatusConnected, Relayed: p.Relayed})
+		}
+		for name, c := range manager.stats {
+			view.Forwards = append(view.Forwards, webCounterView{Name: name, Protocol: "tcp", Active: c.active.Load(), Connections: c.connections.Load(), Rejected: c.rejected.Load(), BytesToLocal: c.bytesToLocal.Load(), BytesToPeer: c.bytesToPeer.Load()})
+		}
+		for name, c := range udp.stats {
+			view.Forwards = append(view.Forwards, webCounterView{Name: name, Protocol: "udp", Active: c.active.Load(), Connections: c.sessions.Load(), Rejected: c.rejected.Load(), BytesToLocal: c.bytesToLocal.Load(), BytesToPeer: c.bytesToPeer.Load()})
+		}
+		sort.Slice(view.Peers, func(i, j int) bool { return view.Peers[i].Name < view.Peers[j].Name })
+		sort.Slice(view.Forwards, func(i, j int) bool { return view.Forwards[i].Name < view.Forwards[j].Name })
+		return webResponse{value: view}
+	case "config":
+		cfg := manager.config
+		return webResponse{value: webRuleView{TCPForwards: cfg.TCPForwards, UDPForwards: cfg.UDPForwards, Echo: cfg.Echo, Notifications: cfg.notificationsEnabled(), NotificationLossAfter: cfg.NotificationLossAfter, WebPort: cfg.Web.Port}}
+	case "rules", "notifications":
+		next := manager.config
+		if req.action == "rules" {
+			next.TCPForwards = req.rules
+			next.Echo = req.echo
+		} else {
+			enabled := req.notifications
+			next.Notifications = &enabled
+			next.NotificationLossAfter = req.lossAfter
+		}
+		if err := next.validateRuntime(); err != nil {
+			return webResponse{err: err}
+		}
+		if err := reloadableConfig(manager.config, next); err != nil {
+			return webResponse{err: err}
+		}
+		if err := applyWebConfig(manager, next, dataDir+"/config.json", configHash); err != nil {
+			return webResponse{err: err}
+		}
+		return webResponse{value: map[string]bool{"applied": true}}
+	default:
+		return webResponse{err: fmt.Errorf("unknown web action")}
+	}
+}
+
+func applyWebConfig(manager *forwardManager, next config, path string, configHash *[32]byte) error {
+	currentHash, err := configFingerprint(path)
+	if err != nil {
+		return err
+	}
+	if currentHash != *configHash {
+		return fmt.Errorf("configuration changed on disk; wait for reload and retry")
+	}
+	previous, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeAtomicConfig(path, append(data, '\n')); err != nil {
+		return err
+	}
+	if err := reloadServiceConfig(manager, path, "web"); err != nil {
+		if rollbackErr := writeAtomicConfig(path, previous); rollbackErr != nil {
+			return fmt.Errorf("reload rejected: %v; restore original config failed: %w", err, rollbackErr)
+		}
+		*configHash, _ = configFingerprint(path)
+		return err
+	}
+	*configHash, _ = configFingerprint(path)
+	return nil
+}
+
+func writeAtomicConfig(path string, data []byte) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("configuration file must be regular and owner-only")
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".config-web-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func reloadServiceConfig(manager *forwardManager, path, reason string) error {

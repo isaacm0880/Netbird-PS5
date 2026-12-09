@@ -229,7 +229,7 @@ func run() (runErr error) {
 		DeviceName: cfg.Hostname, SetupKey: cfg.SetupKey, PrivateKey: privateKey, ManagementURL: cfg.ManagementURL,
 		ConfigPath: dataDir + "/peer.json", StatePath: dataDir + "/state.json",
 		LogLevel: cfg.LogLevel, LogOutput: redactor,
-		DisableClientRoutes: true, BlockInbound: len(cfg.TCPForwards) == 0 && len(cfg.UDPForwards) == 0 && !cfg.Echo.Enabled, BlockLANAccess: true,
+		DisableClientRoutes: true, BlockInbound: len(cfg.TCPForwards) == 0 && len(cfg.UDPForwards) == 0 && !cfg.Echo.Enabled && !cfg.Web.Enabled, BlockLANAccess: true,
 		DisableSSHServer: true,
 	})
 	if err != nil {

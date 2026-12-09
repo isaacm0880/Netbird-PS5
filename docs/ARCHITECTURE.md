@@ -178,6 +178,15 @@ after returning 3,584,640 correct bytes before timing out. See
 [sustained transfer diagnostics](TRANSFER_DIAGNOSTICS.md). The tested ELF is
 preserved as `out/netbird-ps5-traffic-hardware-working.elf`.
 
+Hardware validation of `dff30f2` confirmed startup, connection-loss and
+reconnection notifications, automatic network recovery, continued access to
+the existing web interfaces, and live addition of a TCP forwarding listener.
+The 10 MiB echo completed in 1.66 seconds and the 100 MiB echo in 14.41
+seconds with matching SHA-256 hashes. A 100 MiB slow-receiver variant stalled
+after sending 6,815,744 bytes; the PS5 echo write timed out after two minutes
+and cleaned up. See [transfer diagnostics](TRANSFER_DIAGNOSTICS.md). The ELF is
+backed up locally as `out/netbird-ps5-dff30f2-hardware-working.elf`.
+
 The first client ELF crashed while FreeBSD `GetInfo` tried to run `uname` and
 indexed an absent version token; `/etc/os-release` was also absent. The
 reproducible `patches/netbird-ps5.patch` excludes PS5 from that provider and
@@ -417,6 +426,7 @@ Existing configurations keep diagnostic mode and have no listeners.
 | `tcp_forwards` | `[]` | Up to 16 `{name,netbird_port,local_address,max_connections,idle_timeout}` entries; per-rule idle timeout defaults to the global value. |
 | `udp_forwards` | `[]` | Up to 16 `{name,netbird_port,local_address,max_sessions,idle_timeout}` datagram rules; disabled by default. |
 | `global_udp_session_limit` | `64` | Maximum simultaneous source-address UDP sessions across all rules (1–256). |
+| `web` | disabled | `{enabled,port}` overlay-only status and configuration page; port defaults to 19080 when enabled. |
 | `echo` | disabled | `{enabled,port,max_connections}` overlay echo listener. |
 | `outbound_test` | disabled | `{enabled,address,bytes,interval}`; address is a NetBird peer IP and TCP port. |
 | `global_connection_limit` | `32` | Maximum simultaneous inbound forward/echo connections (1–256). |

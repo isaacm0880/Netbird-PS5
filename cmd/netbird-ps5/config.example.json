@@ -10,6 +10,7 @@
   "diagnostic_duration": "60s",
   "tcp_forwards": [],
   "udp_forwards": [],
+  "web": {"enabled": false},
   "echo": {"enabled": false},
   "outbound_test": {"enabled": false},
   "global_connection_limit": 32,

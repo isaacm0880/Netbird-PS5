@@ -34,6 +34,7 @@ type config struct {
 	TCPForwards           []forwardConfig    `json:"tcp_forwards"`
 	UDPForwards           []udpForwardConfig `json:"udp_forwards"`
 	GlobalUDPSessionLimit int                `json:"global_udp_session_limit"`
+	Web                   webConfig          `json:"web"`
 	Echo                  echoConfig         `json:"echo"`
 	OutboundTest          outboundTestConfig `json:"outbound_test"`
 	GlobalConnectionLimit int                `json:"global_connection_limit"`
@@ -50,14 +51,16 @@ type config struct {
 
 func (cfg config) notificationsEnabled() bool { return cfg.Notifications == nil || *cfg.Notifications }
 
-// Only overlay listeners can change while the engine is running. In particular,
-// changing inbound policy, identity, logging, reconnect policy or resource limits
-// requires a full restart.
+// TCP listeners and Go notification settings can change while the engine runs.
+// Identity, logging, reconnect policy and resource limits require a restart.
 func reloadableConfig(current, next config) error {
 	current.TCPForwards, next.TCPForwards = nil, nil
 	current.Echo, next.Echo = echoConfig{}, echoConfig{}
+	current.Notifications, next.Notifications = nil, nil
+	current.NotificationLossAfter, next.NotificationLossAfter = "", ""
+	current.runtime.notificationLossAfter, next.runtime.notificationLossAfter = 0, 0
 	if !reflect.DeepEqual(current, next) {
-		return errors.New("configuration change requires a full service restart; only tcp_forwards and echo can be reloaded")
+		return errors.New("configuration change requires a full service restart; only tcp_forwards, echo and notification settings can be reloaded")
 	}
 	return nil
 }
@@ -84,6 +87,11 @@ type udpForwardConfig struct {
 	MaxSessions  int    `json:"max_sessions"`
 	IdleTimeout  string `json:"idle_timeout"`
 	idleTimeout  time.Duration
+}
+
+type webConfig struct {
+	Enabled bool `json:"enabled"`
+	Port    int  `json:"port"`
 }
 
 type outboundTestConfig struct {
@@ -358,6 +366,19 @@ func (cfg *config) validateRuntime() error {
 		}
 	} else if cfg.Echo.Port != 0 {
 		return errors.New("echo port set while echo is disabled")
+	}
+	if cfg.Web.Enabled {
+		if cfg.Mode != "service" {
+			return errors.New("web interface requires service mode")
+		}
+		if cfg.Web.Port == 0 {
+			cfg.Web.Port = 19080
+		}
+		if !validPort(cfg.Web.Port) || ports[cfg.Web.Port] || (cfg.Echo.Enabled && cfg.Web.Port == cfg.Echo.Port) {
+			return errors.New("web.port is invalid or conflicts with a TCP listener")
+		}
+	} else if cfg.Web.Port != 0 {
+		return errors.New("web.port set while web is disabled")
 	}
 	if cfg.OutboundTest.Enabled {
 		host, port, err := net.SplitHostPort(cfg.OutboundTest.Address)

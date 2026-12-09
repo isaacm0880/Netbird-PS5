@@ -88,12 +88,14 @@ confirmed prompt sender EOF while NetBird stayed online, duplicate rejection,
 Payload Manager termination and identity/IP reuse. That ELF is backed up as
 `out/netbird-ps5-sender-eof-hardware-working.elf`. Its 39,066,424-byte upload
 took 14.771 seconds; mapping/relocation took 18 ms and the service was active
-at elapsed_ms=1572. Connected, duplicate and shutdown notifications and
-automatic network recovery have since worked on hardware. Long-term
-stability and the cause of a large echo transfer stall remain unverified.
-The next build adds an early native startup notification and debounced
-connection-loss/recovery notifications; those new pop-ups still need PS5
-testing.
+at elapsed_ms=1572. Connected, duplicate, shutdown, startup, sustained-loss
+and reconnection notifications and automatic network recovery have since
+worked on hardware. Testing of `dff30f2` confirmed live addition of a TCP
+forward, a 10 MiB echo in 1.66 seconds and a 100 MiB echo in 14.41 seconds,
+both with matching SHA-256 hashes. A slow-receiver variant timed out on a PS5
+echo write; see [transfer diagnostics](docs/TRANSFER_DIAGNOSTICS.md).
+Long-term stability remains unverified. The validated `dff30f2` ELF is
+preserved as `out/netbird-ps5-dff30f2-hardware-working.elf`.
 
 Create a local configuration from `cmd/netbird-ps5/config.example.json` and
 upload it to `/data/netbird/config.json` with mode `0600`. Keep the existing CA
@@ -125,3 +127,8 @@ connections continue. Other settings need a service restart. See
 Optional [UDP forwarding](docs/UDP_FORWARDING.md) uses explicit overlay
 listeners and bounded, idle-expiring source sessions. It remains untested on
 PS5 hardware and requires a service restart when its rules change.
+
+The optional [overlay web interface](docs/WEB_INTERFACE.md) is disabled by
+default. When enabled, it requires a random owner-only token and a NetBird
+ACL. It displays status and safe diagnostics and can validate and apply TCP
+forward and notification changes. It remains untested on PS5 hardware.

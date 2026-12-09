@@ -159,6 +159,14 @@ func TestReloadRequiresRestartForEngineChanges(t *testing.T) {
 	if err := reloadableConfig(cfg, next); err != nil {
 		t.Fatal(err)
 	}
+	allowed := next
+	enabled := false
+	allowed.Notifications = &enabled
+	allowed.NotificationLossAfter = "30s"
+	allowed.runtime.notificationLossAfter = 30 * time.Second
+	if err := reloadableConfig(cfg, allowed); err != nil {
+		t.Fatalf("notification change requires restart: %v", err)
+	}
 	next.ManagementURL = "https://different.example"
 	if err := reloadableConfig(cfg, next); err == nil {
 		t.Fatal("engine change accepted")

@@ -1,0 +1,398 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type webRequest struct {
+	action        string
+	rules         []forwardConfig
+	echo          echoConfig
+	notifications bool
+	lossAfter     string
+	reply         chan webResponse
+}
+
+type webResponse struct {
+	value any
+	err   error
+}
+
+type webRuleView struct {
+	TCPForwards           []forwardConfig    `json:"tcp_forwards"`
+	UDPForwards           []udpForwardConfig `json:"udp_forwards"`
+	Echo                  echoConfig         `json:"echo"`
+	Notifications         bool               `json:"notifications"`
+	NotificationLossAfter string             `json:"notification_loss_after"`
+	WebPort               int                `json:"web_port"`
+}
+
+type webPeerView struct {
+	Name      string `json:"name"`
+	IP        string `json:"ip"`
+	Connected bool   `json:"connected"`
+	Relayed   bool   `json:"relayed"`
+}
+
+type webCounterView struct {
+	Name         string `json:"name"`
+	Protocol     string `json:"protocol"`
+	Active       int64  `json:"active"`
+	Connections  uint64 `json:"connections"`
+	Rejected     uint64 `json:"rejected"`
+	BytesToLocal uint64 `json:"bytes_to_local"`
+	BytesToPeer  uint64 `json:"bytes_to_peer"`
+}
+
+type webStatusView struct {
+	PID                 int              `json:"pid"`
+	UptimeSeconds       int64            `json:"uptime_seconds"`
+	WebConnections      int64            `json:"web_connections"`
+	ManagementConnected bool             `json:"management_connected"`
+	SignalConnected     bool             `json:"signal_connected"`
+	AssignedIP          string           `json:"assigned_ip"`
+	Peers               []webPeerView    `json:"peers"`
+	Forwards            []webCounterView `json:"forwards"`
+}
+
+type webService struct {
+	server   *http.Server
+	listener net.Listener
+	limited  *limitListener
+	wg       sync.WaitGroup
+}
+
+type limitListener struct {
+	net.Listener
+	sem    chan struct{}
+	active atomic.Int64
+}
+
+type limitConn struct {
+	net.Conn
+	owner *limitListener
+	once  sync.Once
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.owner.sem; c.owner.active.Add(-1) })
+	return err
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.sem <- struct{}{}:
+			l.active.Add(1)
+			return &limitConn{Conn: conn, owner: l}, nil
+		default:
+			_ = conn.Close()
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func webToken(path string) (string, error) {
+	read := func() (string, error) {
+		st, err := os.Lstat(path)
+		if err != nil {
+			return "", err
+		}
+		if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > 128 {
+			return "", errors.New("web token file must be regular and owner-only (chmod 600)")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		value := strings.TrimSpace(string(data))
+		decoded, err := hex.DecodeString(value)
+		if err != nil || len(decoded) != 32 {
+			return "", errors.New("web token must contain 64 hexadecimal characters")
+		}
+		return value, nil
+	}
+	if value, err := read(); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return value, err
+	}
+	bytes := make([]byte, 32)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return read()
+	}
+	if err != nil {
+		return "", err
+	}
+	value := hex.EncodeToString(bytes)
+	_, writeErr := io.WriteString(f, value+"\n")
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(path)
+		return "", errors.Join(writeErr, syncErr, closeErr)
+	}
+	log.Printf("web authentication token created at %s; token value is not logged", path)
+	return value, nil
+}
+
+func startWeb(ctx context.Context, cfg config, listen func(string) (net.Listener, error), requests chan<- webRequest, tokenPath string) (*webService, error) {
+	if !cfg.Web.Enabled {
+		return nil, nil
+	}
+	token, err := webToken(tokenPath)
+	if err != nil {
+		return nil, fmt.Errorf("web authentication: %w", err)
+	}
+	listener, err := listen(net.JoinHostPort("", fmt.Sprint(cfg.Web.Port)))
+	if err != nil {
+		return nil, fmt.Errorf("web overlay listen: %w", err)
+	}
+	limited := &limitListener{Listener: listener, sem: make(chan struct{}, 8)}
+	mux := http.NewServeMux()
+	service := &webService{listener: limited, limited: limited}
+	ask := func(r *http.Request, req webRequest) (webResponse, error) {
+		req.reply = make(chan webResponse, 1)
+		select {
+		case requests <- req:
+		case <-r.Context().Done():
+			return webResponse{}, r.Context().Err()
+		case <-ctx.Done():
+			return webResponse{}, ctx.Err()
+		}
+		select {
+		case result := <-req.reply:
+			return result, result.err
+		case <-r.Context().Done():
+			return webResponse{}, r.Context().Err()
+		case <-ctx.Done():
+			return webResponse{}, ctx.Err()
+		}
+	}
+	jsonReply := func(w http.ResponseWriter, value any) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(value)
+	}
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, webHTML)
+	})
+	mux.HandleFunc("GET /app.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		_, _ = io.WriteString(w, webJS)
+	})
+	mux.HandleFunc("GET /style.css", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		_, _ = io.WriteString(w, webCSS)
+	})
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		result, err := ask(r, webRequest{action: "status"})
+		if err != nil {
+			http.Error(w, "status unavailable", 503)
+			return
+		}
+		jsonReply(w, result.value)
+	})
+	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		result, err := ask(r, webRequest{action: "config"})
+		if err != nil {
+			http.Error(w, "configuration unavailable", 503)
+			return
+		}
+		jsonReply(w, result.value)
+	})
+	mux.HandleFunc("GET /api/logs", func(w http.ResponseWriter, r *http.Request) {
+		lines, err := safeLogTail(dataDir+"/netbird-ps5.log", 64<<10)
+		if err != nil {
+			http.Error(w, "logs unavailable", 503)
+			return
+		}
+		jsonReply(w, map[string]string{"text": lines})
+	})
+	mux.HandleFunc("POST /api/rules", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body struct {
+			TCPForwards *[]forwardConfig `json:"tcp_forwards"`
+			Echo        *echoConfig      `json:"echo"`
+		}
+		if err := decodeWebBody(w, r, &body); err != nil {
+			http.Error(w, "invalid rules: "+err.Error(), 400)
+			return
+		}
+		if body.TCPForwards == nil || body.Echo == nil {
+			http.Error(w, "tcp_forwards and echo are required", 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "rules", rules: *body.TCPForwards, echo: *body.Echo})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"applied": true})
+	})
+	mux.HandleFunc("POST /api/notifications", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body struct {
+			Notifications *bool  `json:"notifications"`
+			LossAfter     string `json:"notification_loss_after"`
+		}
+		if err := decodeWebBody(w, r, &body); err != nil || body.Notifications == nil {
+			http.Error(w, "invalid notification settings", 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "notifications", notifications: *body.Notifications, lossAfter: body.LossAfter})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"applied": true})
+	})
+	service.server = &http.Server{Handler: webSecurity(token, mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8 << 10}
+	service.wg.Add(1)
+	go func() {
+		defer service.wg.Done()
+		if err := service.server.Serve(limited); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("web server stopped: %v", err)
+		}
+	}()
+	log.Printf("web status interface started on NetBird port %d; max_http_connections=8", cfg.Web.Port)
+	return service, nil
+}
+
+func (s *webService) Stop() {
+	if s == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.server.Shutdown(ctx); err != nil {
+		_ = s.server.Close()
+	}
+	_ = s.listener.Close()
+	s.wg.Wait()
+}
+
+func webSecurity(token string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+		username, password, ok := r.BasicAuth()
+		if !ok || username != "netbird" || subtle.ConstantTimeCompare([]byte(password), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Basic realm="NetBird PS5"`)
+			http.Error(w, "authentication required", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func validWebMutation(r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || r.Header.Get("X-NetBird-Request") != "1" {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Scheme != "http" || u.Host != r.Host {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeWebBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("trailing JSON value")
+	}
+	return nil
+}
+
+func safeLogTail(path string, max int64) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	start := st.Size() - max
+	if start < 0 {
+		start = 0
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, max))
+	if err != nil {
+		return "", err
+	}
+	var lines []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if !safeDiagnosticLine(line) {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func safeDiagnosticLine(line string) bool {
+	if len(line) < 21 || line[4] != '/' || line[7] != '/' || line[10] != ' ' || line[13] != ':' || line[16] != ':' || line[19] != ' ' {
+		return false
+	}
+	message := line[20:]
+	lower := strings.ToLower(line)
+	for _, secret := range []string{"setup_key", "privatekey", "private_key", "authorization", "bearer ", "token="} {
+		if strings.Contains(lower, secret) {
+			return false
+		}
+	}
+	for _, prefix := range []string{"resource stats:", "forward stats:", "UDP forward stats:", "service connection state:", "connection progress:", "connection finished:", "UDP session finished:", "configuration reload applied:", "configuration reload rejected:", "notification: event="} {
+		if strings.HasPrefix(message, prefix) {
+			return true
+		}
+	}
+	return false
+}
