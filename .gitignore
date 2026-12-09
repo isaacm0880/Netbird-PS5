@@ -1,0 +1,32 @@
+# Secrets and state
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*setup-key*
+*setup_key*
+/state/
+/data/
+/logs/
+/secrets/
+
+# Local build/toolchains
+/out/
+/build/
+/dist/
+/toolchain/
+/goroot/
+/.gocache/
+/.gotmp/
+*.elf
+*.sig
+*.exe
+*.log
+
+# Editor and OS
+.idea/
+.vscode/
+.DS_Store
