@@ -65,6 +65,8 @@ type forwardConfig struct {
 	NetbirdPort    int    `json:"netbird_port"`
 	LocalAddress   string `json:"local_address"`
 	MaxConnections int    `json:"max_connections"`
+	IdleTimeout    string `json:"idle_timeout"`
+	idleTimeout    time.Duration
 }
 
 type echoConfig struct {
@@ -283,6 +285,12 @@ func (cfg *config) validateRuntime() error {
 		}
 		if f.MaxConnections < 1 || f.MaxConnections > cfg.GlobalConnectionLimit {
 			return fmt.Errorf("tcp_forwards[%d]: max_connections exceeds global limit", i)
+		}
+		if f.IdleTimeout == "" {
+			f.IdleTimeout = cfg.IdleTimeout
+		}
+		if f.idleTimeout, err = durationOption(&f.IdleTimeout, cfg.IdleTimeout, time.Second, 10*time.Minute); err != nil {
+			return fmt.Errorf("tcp_forwards[%d] idle_timeout: %w", i, err)
 		}
 	}
 	if cfg.Echo.Enabled {

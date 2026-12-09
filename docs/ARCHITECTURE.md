@@ -414,7 +414,7 @@ Existing configurations keep diagnostic mode and have no listeners.
 | `notifications` | `true` | Best-effort PS5 connection, duplicate, startup failure and intentional shutdown pop-ups. |
 | `notification_loss_after` | `20s` | Sustained management/signalling outage before one loss notification; 10s–10m. |
 | `startup_timeout`, `diagnostic_duration` | `90s`, `60s` | Startup cap (at most 120s) and diagnostic session cap (at most 90s). |
-| `tcp_forwards` | `[]` | Up to 16 `{name,netbird_port,local_address,max_connections}` entries. |
+| `tcp_forwards` | `[]` | Up to 16 `{name,netbird_port,local_address,max_connections,idle_timeout}` entries; per-rule idle timeout defaults to the global value. |
 | `echo` | disabled | `{enabled,port,max_connections}` overlay echo listener. |
 | `outbound_test` | disabled | `{enabled,address,bytes,interval}`; address is a NetBird peer IP and TCP port. |
 | `global_connection_limit` | `32` | Maximum simultaneous inbound forward/echo connections (1–256). |

@@ -19,7 +19,7 @@ func testForwardConfig(target string) config {
 	return config{GlobalConnectionLimit: 2, TCPForwards: []forwardConfig{{Name: "test", NetbirdPort: 12000, LocalAddress: target, MaxConnections: 2}}, runtime: runtimeOptions{connectTimeout: time.Second, idleTimeout: 2 * time.Second}}
 }
 
-func exerciseLargeEcho(t *testing.T, cfg config, target string, size int64) {
+func exerciseLargeEcho(t *testing.T, cfg config, target string, size int64, readDelay time.Duration) {
 	t.Helper()
 	var overlay net.Listener
 	m := newForwardManager(context.Background(), cfg, func(string) (net.Listener, error) {
@@ -59,9 +59,23 @@ func exerciseLargeEcho(t *testing.T, cfg config, target string, size int64) {
 		written <- peer.(*net.TCPConn).CloseWrite()
 	}()
 	received := sha256.New()
-	n, err := io.Copy(received, peer)
-	if err != nil {
-		t.Fatal(err)
+	var n int64
+	readBuf := make([]byte, 64<<10)
+	for {
+		count, err := peer.Read(readBuf)
+		if count > 0 {
+			_, _ = received.Write(readBuf[:count])
+			n += int64(count)
+			if readDelay > 0 {
+				time.Sleep(readDelay)
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := <-written; err != nil {
 		t.Fatal(err)
@@ -76,7 +90,12 @@ func TestEchoLargeBidirectionalTransfer(t *testing.T) {
 		t.Skip("100 MiB transfer")
 	}
 	cfg := config{GlobalConnectionLimit: 2, Echo: echoConfig{Enabled: true, Port: 19001, MaxConnections: 2}, runtime: runtimeOptions{idleTimeout: 15 * time.Second}}
-	exerciseLargeEcho(t, cfg, "echo", 100<<20)
+	exerciseLargeEcho(t, cfg, "echo", 100<<20, 0)
+}
+
+func TestEchoSlowReceiverFullDuplex(t *testing.T) {
+	cfg := config{GlobalConnectionLimit: 2, Echo: echoConfig{Enabled: true, Port: 19001, MaxConnections: 2}, runtime: runtimeOptions{idleTimeout: 15 * time.Second}}
+	exerciseLargeEcho(t, cfg, "slow echo", 16<<20, 2*time.Millisecond)
 }
 
 func TestForwardLargeBidirectionalTransfer(t *testing.T) {
@@ -98,7 +117,7 @@ func TestForwardLargeBidirectionalTransfer(t *testing.T) {
 	}()
 	cfg := testForwardConfig(local.Addr().String())
 	cfg.runtime.idleTimeout = 15 * time.Second
-	exerciseLargeEcho(t, cfg, "forward", 32<<20)
+	exerciseLargeEcho(t, cfg, "forward", 32<<20, 0)
 }
 
 func TestEchoSlowReceiverAndInterruptedTransfer(t *testing.T) {
@@ -350,6 +369,100 @@ func TestEchoConnectionLimitAndShutdown(t *testing.T) {
 	m.Stop()
 	if got := m.stats["echo"].active.Load(); got != 0 {
 		t.Fatalf("active after stop = %d", got)
+	}
+}
+
+func TestForwardBrowserStyleIdleConnectionsReleaseLimit(t *testing.T) {
+	local, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	go func() {
+		for {
+			c, err := local.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
+		}
+	}()
+	cfg := testForwardConfig(local.Addr().String())
+	cfg.GlobalConnectionLimit = 8
+	cfg.TCPForwards[0].MaxConnections = 4
+	cfg.TCPForwards[0].idleTimeout = 150 * time.Millisecond
+	var overlay net.Listener
+	m := newForwardManager(context.Background(), cfg, func(string) (net.Listener, error) {
+		var err error
+		overlay, err = net.Listen("tcp", "127.0.0.1:0")
+		return overlay, err
+	})
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
+	var held []net.Conn
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < 4; i++ {
+		c, err := net.Dial("tcp", overlay.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write([]byte{'x'}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	fifth, err := net.Dial("tcp", overlay.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fifth.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := fifth.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("fifth connection: n=%d err=%v", n, err)
+	}
+	_ = fifth.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for m.stats["test"].active.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if m.stats["test"].active.Load() != 0 {
+		t.Fatal("idle browser connections retained limit")
+	}
+	fresh, err := net.Dial("tcp", overlay.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	_ = fresh.SetDeadline(time.Now().Add(time.Second))
+	if _, err := fresh.Write([]byte{'z'}); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 1)
+	if _, err := io.ReadFull(fresh, b); err != nil || b[0] != 'z' {
+		t.Fatalf("limit not recovered: %q %v", b, err)
+	}
+}
+
+func TestPerForwardIdleTimeoutValidation(t *testing.T) {
+	cfg := config{TCPForwards: []forwardConfig{{Name: "web", NetbirdPort: 18888, LocalAddress: "127.0.0.1:8888", IdleTimeout: "500ms"}}}
+	if err := cfg.validateRuntime(); err == nil {
+		t.Fatal("accepted subsecond idle timeout")
+	}
+	cfg.TCPForwards[0].IdleTimeout = "20s"
+	if err := cfg.validateRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TCPForwards[0].idleTimeout != 20*time.Second {
+		t.Fatal("per-rule idle timeout was not parsed")
 	}
 }
 
