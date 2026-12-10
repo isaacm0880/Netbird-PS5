@@ -10,9 +10,9 @@ Authorized NetBird peer
 NetBird management/signaling + WireGuard userspace
        |
 PS5 ELF process (patched Go runtime)
-       |-- explicitly allowed inbound TCP/UDP relays --> 127.0.0.1:PS5-service
+       |-- explicit or catch-all TCP/UDP forwarding --> local PS5 service
        |-- selected outbound local forwards ---------> permitted NetBird peer
-       |-- optional authenticated overlay status page / safe logs
+       |-- authenticated native HTTPS LAN and overlay dashboards
 ```
 
 The console's native networking stack and its default routes remain unchanged. Inbound TCP/UDP are separate workstreams; do not assume nblink provides either inbound transport or generic UDP forwarding.
@@ -583,3 +583,15 @@ FreeBSD behavior is preserved. The local copies retain upstream licenses.
 Tailscale launcher; `launcher/netbird/LICENSE.upstream` is retained. The build
 uses the patched Go 1.27.1 runtime, PS5 Payload SDK v0.43, FreeBSD/amd64,
 CGO disabled and the `ps5` tag. No generated ELF is committed.
+
+## Current first-time setup and dashboard design (host validated only)
+
+The baseline ELF from `497c834` is preserved locally as `out/netbird-ps5-497c834-hardware-working.elf`. The new source has not run on PS5. At startup the native launcher still takes its advisory instance lock before loading Go. Go creates `/data/netbird` and `config.json` only if absent. Missing CA roots are provisioned from an embedded pinned 113-subject bundle; an existing bundle is left alone. Existing `peer.json`, `state.json`, settings and recovery token are preserved. A new config selects service mode and Automatic forwarding; a migrated config with no `forward_mode` remains Manual.
+
+The native LAN dashboard binds the detected private IPv4 address before the embedded client is created. It uses TLS 1.3, a persisted ECDSA key and a certificate covering that IP. A changed LAN IP renews the certificate using the same key; its new SHA-256 fingerprint must be verified. The native notification gives the address, a memory-only 128-bit pairing code expiring after 30 minutes, recovery-token file path and certificate fingerprint. API routes, including setup and logs, require a valid session or Basic credential. The static login shell contains no private data, allowing browsers that fail to display a Basic prompt to load it. Five failed attempts from one IP cause a one-minute lockout. Form mutations use JSON, a custom header and same-origin validation. The LAN dashboard disarms the initial watchdog and detaches the ELF sender, then remains running while registration retries or NetBird is deliberately disconnected. A registered peer uses its saved private key; successful first registration clears the setup key and pairing code.
+
+The new `patches/wireguard-netstack-ps5.patch` adds gVisor default transport hooks for unmatched TCP and UDP destination ports. `patches/netbird-ps5.patch` exposes them through the embedded API. Exact listeners are selected first, so manual rules and the overlay dashboard retain precedence. The hook is downstream of NetBird's userspace firewall, which must continue applying ACL rules; this placement and policy denial need hardware verification. Automatic mode maps to the same port on loopback by default. Exclusions, ranges and local-address validation limit access. Global TCP and UDP limits are shared with manual forwarding; per-port limits and 256-port accounting caches bound resources. UDP uses one connected endpoint and local socket per 4-tuple, one-second read checks with an idle expiry, and closes sessions on shutdown. Disabling forwarding leaves both dashboards and the NetBird engine active. Mode and TCP rules hot reload; changes that activate or deactivate existing manual UDP listeners need a restart. The build fails if dependency patches do not apply.
+
+The redesigned frontend is embedded HTML, CSS and JavaScript with no CDN. It has Overview, Forwarding, Settings and Logs views; table and form rendering use DOM text nodes to avoid injecting peer names or log content as HTML. The optional JSON editor remains for experienced users. Web access method or port edits are persisted as restart-required changes, and the API rejects disabling both access methods. Connect, Disconnect and Reconnect controls cancel an active engine attempt without stopping the LAN dashboard; SIGTERM still exits the whole process. The dashboard authentication credential can be rotated without touching peer identity. The new lifecycle and browser behavior require PS5 tests.
+
+The slow-receiver echo stall remains open. Host tests cover ordinary large duplex transfers and some delayed reads, but those run on Linux sockets, not the PS5 netstack. The new forwarding hooks have not been shown to fix or worsen the stall. Continue the controlled tests in [transfer diagnostics](TRANSFER_DIAGNOSTICS.md) and compare application, netstack and relay counters before changing transport behavior.

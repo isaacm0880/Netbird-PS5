@@ -1,6 +1,6 @@
 # NetBird for PS5
 
-Experimental, unofficial NetBird connectivity for **jailbroken PlayStation 5** consoles. On firmware 13.60 the embedded client has authenticated and registered with NetBird Cloud, connected to management, signalling and WebSocket relays, discovered peers, established direct WireGuard handshakes, and completed 60-second diagnostic sessions. Inbound and outbound TCP traffic, web interfaces, remote access and a 100 MiB verified echo transfer have worked on hardware. UDP forwarding and the new overlay web interface have only host-side validation.
+Experimental, unofficial NetBird connectivity for **jailbroken PlayStation 5** consoles. On firmware 13.60 the embedded client has authenticated and registered with NetBird Cloud, connected to management, signalling and WebSocket relays, discovered peers, established direct WireGuard handshakes, and completed 60-second diagnostic sessions. Inbound and outbound TCP traffic, web interfaces, remote access and a 100 MiB verified echo transfer have worked on hardware. The new first-time dashboard and automatic forwarding paths have only host-side validation.
 
 This is not affiliated with Sony or NetBird. Do not run unreviewed privileged payloads on a console.
 
@@ -97,40 +97,35 @@ echo write; see [transfer diagnostics](docs/TRANSFER_DIAGNOSTICS.md).
 Long-term stability remains unverified. The validated `dff30f2` ELF is
 preserved as `out/netbird-ps5-dff30f2-hardware-working.elf`.
 
-Create a local configuration from `cmd/netbird-ps5/config.example.json` and
-upload it to `/data/netbird/config.json` with mode `0600`. Keep the existing CA
-bundle at `/data/netbird/ca-certificates.crt`. The payload writes NetBird's peer
-identity to `/data/netbird/peer.json`, runtime state to
-`/data/netbird/state.json`, and diagnostics to `/data/netbird/netbird-ps5.log`.
-The launcher writes `/data/netbird/launcher.log`. All these paths are excluded
-from Git. A setup key is needed for first registration. With a valid `peer.json`,
-`setup_key` may be omitted or empty. Keep `peer.json` and `state.json` intact.
+## Fresh installation (new build; PS5 validation pending)
 
-No forwarding or test listener is enabled by default. Configured TCP ports
-listen on the NetBird userspace interface and forward only to a specified
-loopback or assigned private PS5 address. NetBird access policies remain in
-force. System DNS, host routing, NanoDNS and the kernel network stack are not
-modified. Manual forwarding and application traffic have worked on PS5, but
-ACL denial behavior and sustained 100 MiB echo traffic still need testing.
+1. Launch `out/netbird-ps5.elf` through the ELF loader or Payload Manager. Do not run a second copy alongside it.
+2. The payload creates `/data/netbird` and an owner-only default configuration, installs embedded CA roots if needed, and starts the native LAN dashboard **before** attempting NetBird registration. The startup watchdog is disarmed once the dashboard is ready.
+3. Read the PS5 notifications for the detected local HTTPS address, a temporary pairing code, the recovery code file location and the dashboard certificate fingerprint. Open `https://<PS5-LAN-IP>:19080/` from a phone or computer on the same LAN. Verify the displayed certificate fingerprint before entering a setup key. The recovery credential is in `/data/netbird/web-token` (mode `0600`).
+4. Sign in, select NetBird Cloud or a self-hosted HTTPS management URL, enter a setup key and choose a forwarding mode. The setup key is removed from configuration after a persistent peer identity has been written. The page remains available if registration fails, so the form can be corrected and retried.
+5. After connection, use the assigned NetBird IP. The overlay dashboard is `http://<NetBird-IP>:19080/` for administrator peers allowed by NetBird ACLs. The local LAN dashboard continues to work during NetBird disconnections.
 
-See the [application traffic test plan](docs/APPLICATION_TRAFFIC_TESTS.md) for
-explicit echo, web manager, outbound, integrity and ACL checks.
-The [automatic forwarding investigation](docs/AUTOMATIC_FORWARDING.md)
-explains why catch-all same-port forwarding needs upstream netstack changes;
-manual forwarding stays the supported mode.
+The self-signed LAN certificate is not automatically trusted by browsers. Its fingerprint is shown on the PS5 and in `launcher.log`; verify it before submitting credentials. The setup key travels inside that TLS connection. If you cannot verify the fingerprint, use a trusted local PS5 file-access method to copy the certificate and verify it before setup. Pairing codes expire after 30 minutes; the persistent recovery token remains available in the owner-only file. No router mapping is created.
 
-In persistent service mode, edits to `tcp_forwards` and `echo` are validated
-and applied within 10 seconds without restarting the engine. Unchanged
-connections continue. Other settings need a service restart. See
-[configuration reload](docs/CONFIG_RELOAD.md) for rollback and test steps.
+### Configuration and migration
 
-Optional [UDP forwarding](docs/UDP_FORWARDING.md) uses explicit overlay
-listeners and bounded, idle-expiring source sessions. It remains untested on
-PS5 hardware and requires a service restart when its rules change.
+The [example configuration](cmd/netbird-ps5/config.example.json) shows new-install defaults. A missing config creates service mode, both dashboard access methods and **Automatic** forwarding. Existing `config.json` files are left intact. If an existing config omits `forward_mode`, it remains **Manual**, so upgrades do not broaden exposure. An omitted `web.lan_enabled` remains false; enable it explicitly to add a native LAN listener. Existing `peer.json`, `state.json` and certificate bundles are never regenerated or replaced merely for upgrade. Keep these files and permissions intact.
 
-The optional [overlay web interface](docs/WEB_INTERFACE.md) is disabled by
-default. When enabled, it requires a random owner-only token and a NetBird
-ACL. It displays status and safe diagnostics and can validate and apply TCP
-forward and notification changes. It remains untested on PS5 hardware.
-See [the next hardware test plan](docs/HARDWARE_VALIDATION_NEXT.md) for exact
-manual commands and checks.
+`forward_mode` accepts `automatic`, `manual`, `disabled`. Automatic forwards eligible TCP ports and experimental UDP flows to the same port on `auto_local_ip` (default `127.0.0.1`) after the NetBird userspace ACL firewall. `auto_excluded_ports` and `auto_port_ranges` narrow the set; `manual_overrides` enables exact TCP/UDP rules to take priority. The dashboard port is always reserved. Disabled mode leaves NetBird and the dashboard running. An existing service bound only to the PS5 LAN IP needs a manual override to that assigned IP, or an explicit `auto_local_ip` change. Automatic forwarding can expose sensitive FTP and payload-loader ports to peers allowed by NetBird policies; review those policies first.
+
+The dashboard uses form-based TCP rule management with validated hot reload and rollback. Explicit UDP rules remain file-based and require a restart. Dashboard access/port changes require a restart and the API refuses to disable both access methods. Notifications and TCP forwarding settings apply immediately. The optional diagnostic mode and manual forwards remain available. See [dashboard details](docs/WEB_INTERFACE.md), [automatic forwarding](docs/AUTOMATIC_FORWARDING.md), [application tests](docs/APPLICATION_TRAFFIC_TESTS.md) and [transfer diagnostics](docs/TRANSFER_DIAGNOSTICS.md).
+
+### Known limits
+
+The native LAN listener binds the detected IP at launch. If the address changes or no private LAN address is available, a restart may be needed. Automatic TCP and UDP forwarding, first-time pairing, Brave login, and the new dashboard require PS5 testing. UDP catch-all especially needs ACL-denial, large-datagram and cleanup checks. The slow-receiver 100 MiB echo stall remains unresolved; a normal 100 MiB transfer succeeded on hardware. The new frontend does not implement identity reset, setup-key re-enrolment, or UDP rule forms. The older bounded diagnostic mode is unchanged. System DNS, host routing, NanoDNS and kernel TUN operations are not modified.
+
+### Manual PS5 smoke test
+
+From CachyOS Fish, after checking the ELF path and without launching an older service concurrently:
+
+```fish
+set -l PS5_LAN_IP 192.168.0.212
+nc -N $PS5_LAN_IP 9021 < out/netbird-ps5.elf
+```
+
+For first setup, open the HTTPS URL in the notification and verify its certificate fingerprint. With an existing identity, verify that the same NetBird IP returns and no new setup key is requested. Launch the ELF a second time and confirm native duplicate rejection. Test the dashboard during an intentional Disconnect, reconnect, and a temporary PS5 network interruption. For application traffic use the exact commands in [application traffic tests](docs/APPLICATION_TRAFFIC_TESTS.md), plus a denied peer to confirm ACL enforcement. Stop through Payload Manager and confirm a subsequent relaunch succeeds. Keep NanoDNS enabled during the longer-running test. **Do not treat host tests or an online dashboard indicator as proof of application traffic.**

@@ -1,44 +1,13 @@
-# Overlay web status and configuration
+# Local and overlay dashboard
 
-The web interface is disabled by default. To enable it, set `"mode":"service"`
-and `"web":{"enabled":true,"port":19080}` in `/data/netbird/config.json`,
-then restart the service. It listens with `client/embed.ListenTCP` on the
-assigned NetBird address only. It does not open a physical LAN listener.
-Allow only the intended administrator peers to TCP port 19080 in NetBird's
-access policy. NetBird ACL enforcement remains enabled.
+**Status:** implemented and host tested; first-time setup, native HTTPS access, browser behavior and automatic forwarding still need PS5 validation.
 
-On first launch with web enabled, the service creates
-`/data/netbird/web-token` with mode `0600`. It contains a random 64-character
-hexadecimal password for HTTP Basic authentication. The username is
-`netbird`. Retrieve the token through your existing trusted PS5 file access
-method and enter it in the browser's Basic authentication prompt. The token
-is never logged or returned by the web API. If the file exists but has unsafe
-permissions or an invalid value, web startup fails rather than opening an
-unauthenticated interface. The web listener is limited to eight concurrent
-HTTP connections, has request and idle timeouts, and rejects cross-origin
-configuration writes.
+On an empty installation, the payload creates `/data/netbird` and an owner-only `config.json`. The default is persistent service mode, Automatic forwarding, and both dashboards on port 19080. A pinned Mozilla-derived CA bundle is embedded in the ELF and written only if `/data/netbird/ca-certificates.crt` is absent. Existing certificate bundles, configuration, `peer.json` and `state.json` are preserved. Existing configs without `forward_mode` remain Manual; without `web.lan_enabled` the native LAN dashboard remains off, preserving prior exposure choices.
 
-The page shows management and signalling connectivity, assigned NetBird IP,
-PID, uptime, peers, active web connections, TCP and UDP forwarding counters,
-and the configured rules. It offers a safe diagnostic log tail containing
-only selected status and traffic lines; credentials and raw upstream logs are
-not served. Rule edits can add, modify and remove **TCP** forwards and the
-echo listener through the existing validated reload transaction. An edit is
-written to `config.json` with mode `0600`, applied, and restored if binding
-fails. Existing accepted connections retain their original target. Web
-notification settings apply to the running Go service; native launcher
-notifications use the new setting on the next launch.
+The native LAN dashboard starts before NetBird enrollment. It listens only on the detected private PS5 LAN IP and uses a locally generated TLS 1.3 ECDSA certificate. The certificate and key are owner-only files. The PS5 notification gives the dashboard HTTPS URL, a 128-bit base32 pairing code valid for 30 minutes, recovery-token location and certificate SHA-256 fingerprint. Verify the certificate fingerprint in the browser before entering a setup key. A self-signed certificate causes a browser warning; accepting an unverified certificate would allow a LAN attacker to impersonate the dashboard. The permanent recovery code is a random 256-bit value in `/data/netbird/web-token` (mode 0600). Pairing codes are memory-only, are never logged, and are revoked on successful registration.
 
-UDP rules and the web port require a full service restart. The web page
-shows UDP rules read-only. Neither the page nor its API exposes the setup key,
-stored WireGuard private key, state file, or web token.
+The initial static page contains no status or configuration and can load without a Basic authentication prompt. Sign-in sends a code over the HTTPS LAN connection and receives a 12-hour HttpOnly, SameSite=Strict session cookie. Existing HTTP Basic authentication remains available for automation (`netbird` username and recovery token password). All API data and mutations require authentication. Five failed attempts from one address cause a one-minute lockout. Configuration mutations require JSON, a custom request header and same-origin checks. Credential rotation invalidates prior sessions and writes a new owner-only recovery token. The overlay dashboard uses the WireGuard-protected NetBird address on the same port and the same credentials; its browser URL uses HTTP within the encrypted overlay. Restrict overlay dashboard access with NetBird ACLs. No public router mapping is created.
 
-For a manual hardware check, enable the page in an ignored local copy of the
-existing config while preserving `peer.json` and `state.json`; restart the
-payload through Payload Manager. From a NetBird peer allowed by policy, visit
-`http://<PS5-NetBird-IP>:19080/`. Confirm an anonymous request receives HTTP
-401, then authenticate as `netbird` with the token file. Change a TCP rule
-using the page and confirm the rule works without an engine restart. Submit
-an invalid port or conflicting rule and confirm the page reports rejection
-while the prior rule continues to work. Confirm a peer denied by NetBird
-policy cannot reach the page. These checks have **not** yet run on PS5.
+The setup wizard accepts a hostname, NetBird Cloud or HTTPS self-hosted management URL, setup key and forwarding mode. The dashboard stays available during registration errors and network outages. On successful registration, it checks for a persisted peer identity, removes the setup key from config and disables pairing. Reconnect uses the stored identity; it does not generate a replacement unless no valid identity exists. The Overview shows connection, IP, peers, traffic and technical details. Forwarding has Automatic/Manual/Disabled mode settings, port exclusions/ranges, manual TCP rule forms and an optional advanced JSON editor. TCP changes use validated hot reload with rollback on bind failure. UDP explicit rules remain file-based and require a restart. Settings include connect, disconnect and reconnect controls, dashboard access and port settings (restart required), notifications and credential rotation. Logs show a filtered safe diagnostic tail with copy/download and severity filtering.
+
+The dashboard remains available when no NetBird engine is running. Intentional disconnect cancels the engine and reconnect loops without stopping the LAN dashboard; Connect starts a new attempt. This control path and Brave behavior need PS5 testing. The local dashboard is bound to the detected LAN IP at launch; a change to a different IP requires restarting the payload. If no private LAN IP can be detected, startup currently fails with a clear launcher error.
