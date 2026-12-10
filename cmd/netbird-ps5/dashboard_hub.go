@@ -197,6 +197,16 @@ func (h *dashboardHub) handle(req webRequest) webResponse {
 		}
 		h.updateConfig(cfg)
 		return webResponse{value: map[string]bool{"restart_required": true}}
+	case "udp_rules":
+		cfg.UDPForwards = req.udpRules
+		if err := cfg.validateRuntime(); err != nil {
+			return webResponse{err: err}
+		}
+		if err := writeConfigWithoutLogging(h.configPath, cfg); err != nil {
+			return webResponse{err: err}
+		}
+		h.updateConfig(cfg)
+		return webResponse{value: map[string]bool{"restart_required": true}}
 	case "connection":
 		if req.control != "connect" && req.control != "disconnect" && req.control != "reconnect" {
 			return webResponse{err: fmt.Errorf("invalid connection action")}
@@ -212,6 +222,26 @@ func (h *dashboardHub) handle(req webRequest) webResponse {
 			default:
 			}
 			h.control <- req.control
+		}
+		return webResponse{value: map[string]bool{"accepted": true}}
+	case "identity_reset":
+		if req.confirmation != "RESET PEER IDENTITY" {
+			return webResponse{err: fmt.Errorf("type RESET PEER IDENTITY to confirm")}
+		}
+		if cfg.SetupPending {
+			return webResponse{err: fmt.Errorf("no registered identity to reset")}
+		}
+		if !cfg.Web.LanEnabled {
+			return webResponse{err: fmt.Errorf("enable the LAN dashboard before resetting identity")}
+		}
+		select {
+		case h.control <- "identity_reset":
+		default:
+			select {
+			case <-h.control:
+			default:
+			}
+			h.control <- "identity_reset"
 		}
 		return webResponse{value: map[string]bool{"accepted": true}}
 	default:

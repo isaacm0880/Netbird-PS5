@@ -493,7 +493,7 @@ func handleServiceWebRequest(client *embed.Client, manager *forwardManager, udp 
 			cfg = disk
 		}
 		return webResponse{value: configView(cfg)}
-	case "connection":
+	case "connection", "identity_reset":
 		if hub == nil {
 			return webResponse{err: fmt.Errorf("connection controls require the LAN dashboard")}
 		}
@@ -533,6 +533,21 @@ func handleServiceWebRequest(client *embed.Client, manager *forwardManager, udp 
 		}
 		*configHash, _ = configFingerprint(dataDir + "/config.json")
 		log.Printf("advanced settings saved; restart required")
+		return webResponse{value: map[string]bool{"restart_required": true}}
+	case "udp_rules":
+		next, _, _, err := loadConfig(dataDir + "/config.json")
+		if err != nil {
+			return webResponse{err: err}
+		}
+		next.UDPForwards = req.udpRules
+		if err := next.validateRuntime(); err != nil {
+			return webResponse{err: err}
+		}
+		if err := writeConfigWithoutLogging(dataDir+"/config.json", next); err != nil {
+			return webResponse{err: err}
+		}
+		*configHash, _ = configFingerprint(dataDir + "/config.json")
+		log.Printf("UDP rules saved; restart required")
 		return webResponse{value: map[string]bool{"restart_required": true}}
 	case "rules", "notifications", "forwarding":
 		if disk, _, _, err := loadConfig(dataDir + "/config.json"); err == nil {

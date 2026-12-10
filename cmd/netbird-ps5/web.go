@@ -26,6 +26,7 @@ type webRequest struct {
 	action            string
 	setup             setupInput
 	rules             []forwardConfig
+	udpRules          []udpForwardConfig
 	echo              echoConfig
 	forwardMode       string
 	manualOverrides   bool
@@ -34,6 +35,7 @@ type webRequest struct {
 	autoLocalIP       string
 	webSettings       webConfig
 	control           string
+	confirmation      string
 	advanced          advancedInput
 	notifications     bool
 	lossAfter         string
@@ -373,6 +375,25 @@ func startWeb(ctx context.Context, cfg config, listen func(string) (net.Listener
 		}
 		jsonReply(w, map[string]bool{"applied": true})
 	})
+	mux.HandleFunc("POST /api/udp-rules", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body struct {
+			Rules *[]udpForwardConfig `json:"udp_forwards"`
+		}
+		if err := decodeWebBody(w, r, &body); err != nil || body.Rules == nil {
+			http.Error(w, "invalid UDP rules", 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "udp_rules", udpRules: *body.Rules})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"restart_required": true})
+	})
 	mux.HandleFunc("POST /api/forwarding", func(w http.ResponseWriter, r *http.Request) {
 		if !validWebMutation(r) {
 			http.Error(w, "request origin or content type rejected", 403)
@@ -463,6 +484,25 @@ func startWeb(ctx context.Context, cfg config, listen func(string) (net.Listener
 			return
 		}
 		_, err := ask(r, webRequest{action: "connection", control: body.Action})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"accepted": true})
+	})
+	mux.HandleFunc("POST /api/identity/reset", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body struct {
+			Confirm string `json:"confirm"`
+		}
+		if err := decodeWebBody(w, r, &body); err != nil {
+			http.Error(w, "invalid reset request", 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "identity_reset", confirmation: body.Confirm})
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return

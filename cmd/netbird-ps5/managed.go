@@ -29,6 +29,33 @@ func newManagedClient(cfg config, redactor *lineRedactor) (*embed.Client, error)
 	})
 }
 
+func managedControl(action string, cfg *config, hub *dashboardHub) bool {
+	if action == "disconnect" {
+		return true
+	}
+	if action != "identity_reset" {
+		return false
+	}
+	next, suffix, err := resetRegisteredIdentity(dataDir, *cfg)
+	if err != nil {
+		log.Printf("identity reset failed: %v", err)
+		hub.setPhase("identity_reset_failed", err.Error())
+		return true
+	}
+	*cfg = next
+	hub.updateConfig(next)
+	hub.setPhase("setup_required", "")
+	code, err := newPairingCode()
+	if err != nil {
+		log.Printf("new pairing code after identity reset unavailable: %v", err)
+	}
+	if code != "" {
+		notifyBestEffort(next.notificationsEnabled(), "setup_pairing_code", "NetBird dashboard pairing code:\n"+code)
+	}
+	log.Printf("identity reset complete: backup_suffix=%s; waiting for new setup key", suffix)
+	return false
+}
+
 func runManaged(ctx context.Context, cfg config, startup time.Duration, redactor *lineRedactor, reloads <-chan os.Signal) error {
 	var hub *dashboardHub
 	disconnected := false
@@ -57,9 +84,7 @@ func runManaged(ctx context.Context, cfg config, startup time.Duration, redactor
 				disconnected = false
 				continue
 			case action := <-hub.control:
-				if action != "disconnect" {
-					disconnected = false
-				}
+				disconnected = managedControl(action, &cfg, hub)
 				continue
 			case <-ctx.Done():
 				return nil
@@ -72,9 +97,7 @@ func runManaged(ctx context.Context, cfg config, startup time.Duration, redactor
 				case cfg = <-hub.enroll:
 					continue
 				case action := <-hub.control:
-					if action == "disconnect" {
-						disconnected = true
-					}
+					disconnected = managedControl(action, &cfg, hub)
 					continue
 				case <-ctx.Done():
 					return nil
@@ -92,9 +115,7 @@ func runManaged(ctx context.Context, cfg config, startup time.Duration, redactor
 				case cfg = <-hub.enroll:
 					continue
 				case action := <-hub.control:
-					if action == "disconnect" {
-						disconnected = true
-					}
+					disconnected = managedControl(action, &cfg, hub)
 					continue
 				case <-ctx.Done():
 					return nil
@@ -124,9 +145,7 @@ func runManaged(ctx context.Context, cfg config, startup time.Duration, redactor
 			case cfg = <-hub.enroll:
 				continue
 			case action := <-hub.control:
-				if action == "disconnect" {
-					disconnected = true
-				}
+				disconnected = managedControl(action, &cfg, hub)
 				continue
 			case <-ctx.Done():
 				return nil
@@ -140,9 +159,7 @@ func runManaged(ctx context.Context, cfg config, startup time.Duration, redactor
 			cancel()
 			<-result
 			cfg = hub.currentConfig()
-			if action == "disconnect" {
-				disconnected = true
-			}
+			disconnected = managedControl(action, &cfg, hub)
 			continue
 		case <-ctx.Done():
 			cancel()
