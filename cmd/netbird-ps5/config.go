@@ -57,6 +57,22 @@ type config struct {
 
 func (cfg config) notificationsEnabled() bool { return cfg.Notifications == nil || *cfg.Notifications }
 
+func validateAdvancedConfig(cfg *config) error {
+	if len(cfg.Hostname) == 0 || len(cfg.Hostname) > 63 || strings.ContainsAny(cfg.Hostname, "\r\n\t") {
+		return errors.New("hostname must be 1..63 characters without controls")
+	}
+	u, err := url.Parse(cfg.ManagementURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("management server must be an HTTPS URL without credentials")
+	}
+	switch cfg.LogLevel {
+	case "trace", "debug", "info", "warn", "error":
+	default:
+		return errors.New("log_level must be trace, debug, info, warn or error")
+	}
+	return cfg.validateRuntime()
+}
+
 func serviceInbound(cfg config) bool {
 	if cfg.Web.Enabled {
 		return true

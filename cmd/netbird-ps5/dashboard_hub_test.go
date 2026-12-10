@@ -68,3 +68,32 @@ func TestConnectionControlsPreserveSetupRequirement(t *testing.T) {
 		t.Fatalf("control=%s", got)
 	}
 }
+
+func TestAdvancedSettingsValidationAndPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if _, err := ensureDefaultConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newDashboardHub(cfg, netip.Addr{}, path)
+	input := advancedInput{Hostname: "Living-Room-PS5", ManagementURL: "http://unsafe.invalid", LogLevel: "info", GlobalConnectionLimit: 32, GlobalUDPSessionLimit: 64, ConnectTimeout: "5s", IdleTimeout: "2m", ResourceInterval: "30s", LogMaxBytes: 1 << 20, LogBackups: 3}
+	before, _ := os.ReadFile(path)
+	if got := h.handle(webRequest{action: "advanced", advanced: input}); got.err == nil {
+		t.Fatal("HTTP management URL accepted")
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != string(before) {
+		t.Fatal("invalid settings changed persistent config")
+	}
+	input.ManagementURL = "https://api.netbird.io:443"
+	if got := h.handle(webRequest{action: "advanced", advanced: input}); got.err != nil {
+		t.Fatal(got.err)
+	}
+	stored, _, _, err := loadConfig(path)
+	if err != nil || stored.Hostname != input.Hostname || stored.ManagementURL != input.ManagementURL || !stored.SetupPending {
+		t.Fatalf("settings not persisted safely: %v %+v", err, stored)
+	}
+}

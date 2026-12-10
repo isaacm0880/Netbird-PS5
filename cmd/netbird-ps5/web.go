@@ -34,9 +34,30 @@ type webRequest struct {
 	autoLocalIP       string
 	webSettings       webConfig
 	control           string
+	advanced          advancedInput
 	notifications     bool
 	lossAfter         string
 	reply             chan webResponse
+}
+
+type advancedInput struct {
+	Hostname              string `json:"hostname"`
+	ManagementURL         string `json:"management_url"`
+	LogLevel              string `json:"log_level"`
+	GlobalConnectionLimit int    `json:"global_connection_limit"`
+	GlobalUDPSessionLimit int    `json:"global_udp_session_limit"`
+	ConnectTimeout        string `json:"connect_timeout"`
+	IdleTimeout           string `json:"idle_timeout"`
+	ResourceInterval      string `json:"resource_interval"`
+	LogMaxBytes           int64  `json:"log_max_bytes"`
+	LogBackups            int    `json:"log_backups"`
+}
+
+func (input advancedInput) apply(cfg *config) {
+	cfg.Hostname, cfg.ManagementURL, cfg.LogLevel = input.Hostname, input.ManagementURL, input.LogLevel
+	cfg.GlobalConnectionLimit, cfg.GlobalUDPSessionLimit = input.GlobalConnectionLimit, input.GlobalUDPSessionLimit
+	cfg.ConnectTimeout, cfg.IdleTimeout, cfg.ResourceInterval = input.ConnectTimeout, input.IdleTimeout, input.ResourceInterval
+	cfg.LogMaxBytes, cfg.LogBackups = input.LogMaxBytes, input.LogBackups
 }
 
 var dashboardToken atomic.Value // string shared by LAN and overlay servers
@@ -60,6 +81,14 @@ type webRuleView struct {
 	AutomaticUDPAvailable bool               `json:"automatic_udp_available"`
 	WebLANEnabled         bool               `json:"web_lan_enabled"`
 	WebEnabled            bool               `json:"web_enabled"`
+	LogLevel              string             `json:"log_level"`
+	GlobalConnectionLimit int                `json:"global_connection_limit"`
+	GlobalUDPSessionLimit int                `json:"global_udp_session_limit"`
+	ConnectTimeout        string             `json:"connect_timeout"`
+	IdleTimeout           string             `json:"idle_timeout"`
+	ResourceInterval      string             `json:"resource_interval"`
+	LogMaxBytes           int64              `json:"log_max_bytes"`
+	LogBackups            int                `json:"log_backups"`
 	TCPForwards           []forwardConfig    `json:"tcp_forwards"`
 	UDPForwards           []udpForwardConfig `json:"udp_forwards"`
 	Echo                  echoConfig         `json:"echo"`
@@ -73,6 +102,9 @@ func configView(cfg config) webRuleView {
 		ForwardMode: cfg.ForwardMode, ManualOverrides: cfg.ManualOverrides, AutoExcludedPorts: cfg.AutoExcludedPorts,
 		AutoPortRanges: cfg.AutoPortRanges, AutoLocalIP: cfg.AutoLocalIP, AutomaticTCPAvailable: true,
 		AutomaticUDPAvailable: true, WebLANEnabled: cfg.Web.LanEnabled, WebEnabled: cfg.Web.Enabled,
+		LogLevel: cfg.LogLevel, GlobalConnectionLimit: cfg.GlobalConnectionLimit, GlobalUDPSessionLimit: cfg.GlobalUDPSessionLimit,
+		ConnectTimeout: cfg.ConnectTimeout, IdleTimeout: cfg.IdleTimeout, ResourceInterval: cfg.ResourceInterval,
+		LogMaxBytes: cfg.LogMaxBytes, LogBackups: cfg.LogBackups,
 		TCPForwards: cfg.TCPForwards, UDPForwards: cfg.UDPForwards, Echo: cfg.Echo,
 		Notifications: cfg.notificationsEnabled(), NotificationLossAfter: cfg.NotificationLossAfter, WebPort: cfg.Web.Port}
 }
@@ -436,6 +468,23 @@ func startWeb(ctx context.Context, cfg config, listen func(string) (net.Listener
 			return
 		}
 		jsonReply(w, map[string]bool{"accepted": true})
+	})
+	mux.HandleFunc("POST /api/advanced", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body advancedInput
+		if err := decodeWebBody(w, r, &body); err != nil {
+			http.Error(w, "invalid advanced settings", 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "advanced", advanced: body})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"restart_required": true})
 	})
 	mux.HandleFunc("POST /api/auth/rotate", func(w http.ResponseWriter, r *http.Request) {
 		if !validWebMutation(r) {

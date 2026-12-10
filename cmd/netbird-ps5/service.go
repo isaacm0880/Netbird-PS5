@@ -178,7 +178,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			_ = stopClient(client)
 			return nil
 		}
-		if cfg.SetupPending && cfg.SetupKey != "" {
+		if cfg.SetupPending {
 			if _, identityErr := existingPrivateKey(dataDir + "/peer.json"); identityErr != nil {
 				_ = stopClient(client)
 				return fmt.Errorf("registration returned without a persistent identity: %w", identityErr)
@@ -490,7 +490,7 @@ func handleServiceWebRequest(client *embed.Client, manager *forwardManager, udp 
 	case "config":
 		cfg := manager.config
 		if disk, _, _, err := loadConfig(dataDir + "/config.json"); err == nil {
-			cfg.Web = disk.Web
+			cfg = disk
 		}
 		return webResponse{value: configView(cfg)}
 	case "connection":
@@ -499,7 +499,10 @@ func handleServiceWebRequest(client *embed.Client, manager *forwardManager, udp 
 		}
 		return hub.handle(req)
 	case "web_settings":
-		next := cloneConfig(manager.config)
+		next, _, _, err := loadConfig(dataDir + "/config.json")
+		if err != nil {
+			return webResponse{err: err}
+		}
 		if !req.webSettings.Enabled && !req.webSettings.LanEnabled {
 			return webResponse{err: fmt.Errorf("at least one dashboard access method must remain enabled")}
 		}
@@ -516,9 +519,26 @@ func handleServiceWebRequest(client *embed.Client, manager *forwardManager, udp 
 		*configHash, _ = configFingerprint(dataDir + "/config.json")
 		log.Printf("dashboard settings saved; restart required to change access methods or port")
 		return webResponse{value: map[string]bool{"restart_required": true}}
+	case "advanced":
+		next, _, _, err := loadConfig(dataDir + "/config.json")
+		if err != nil {
+			return webResponse{err: err}
+		}
+		req.advanced.apply(&next)
+		if err := validateAdvancedConfig(&next); err != nil {
+			return webResponse{err: err}
+		}
+		if err := writeConfigWithoutLogging(dataDir+"/config.json", next); err != nil {
+			return webResponse{err: err}
+		}
+		*configHash, _ = configFingerprint(dataDir + "/config.json")
+		log.Printf("advanced settings saved; restart required")
+		return webResponse{value: map[string]bool{"restart_required": true}}
 	case "rules", "notifications", "forwarding":
-		if disk, _, _, err := loadConfig(dataDir + "/config.json"); err == nil && disk.Web != manager.config.Web {
-			return webResponse{err: fmt.Errorf("dashboard access settings are pending; restart before changing other settings")}
+		if disk, _, _, err := loadConfig(dataDir + "/config.json"); err == nil {
+			if reloadableConfig(manager.config, disk) != nil {
+				return webResponse{err: fmt.Errorf("restart-required settings are pending; restart before changing live settings")}
+			}
 		}
 		next := cloneConfig(manager.config)
 		switch req.action {

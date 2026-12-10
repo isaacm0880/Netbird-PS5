@@ -187,6 +187,16 @@ func (h *dashboardHub) handle(req webRequest) webResponse {
 		}
 		h.updateConfig(cfg)
 		return webResponse{value: map[string]bool{"restart_required": true}}
+	case "advanced":
+		req.advanced.apply(&cfg)
+		if err := validateAdvancedConfig(&cfg); err != nil {
+			return webResponse{err: err}
+		}
+		if err := writeConfigWithoutLogging(h.configPath, cfg); err != nil {
+			return webResponse{err: err}
+		}
+		h.updateConfig(cfg)
+		return webResponse{value: map[string]bool{"restart_required": true}}
 	case "connection":
 		if req.control != "connect" && req.control != "disconnect" && req.control != "reconnect" {
 			return webResponse{err: fmt.Errorf("invalid connection action")}
