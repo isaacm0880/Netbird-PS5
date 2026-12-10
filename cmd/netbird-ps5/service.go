@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -91,6 +92,9 @@ func stopClient(client *embed.Client) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := client.Stop(ctx); err != nil {
+		if errors.Is(err, embed.ErrClientNotStarted) {
+			return nil
+		}
 		log.Printf("client shutdown error: %v", err)
 		return err
 	} else {
@@ -117,7 +121,7 @@ func nextBackoff(current, max time.Duration) time.Duration {
 	return current * 2
 }
 
-func runService(ctx context.Context, client *embed.Client, cfg config, startup time.Duration, reloads <-chan os.Signal) error {
+func runService(ctx context.Context, client *embed.Client, cfg config, startup time.Duration, reloads <-chan os.Signal, hub *dashboardHub) error {
 	log.Printf("persistent service starting: pid=%d", os.Getpid())
 	backoff := cfg.runtime.reconnectInitial
 	firstAttempt := true
@@ -127,7 +131,7 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	var mgmConnections, signalConnections uint64
 	senderDetached := false
 	connectedNotificationSent := false
-	engineInboundAllowed := len(cfg.TCPForwards) != 0 || len(cfg.UDPForwards) != 0 || cfg.Echo.Enabled || cfg.Web.Enabled
+	engineInboundAllowed := serviceInbound(cfg)
 	var notice connectivityNotice
 	defer func() {
 		if ctx.Err() != nil && connectedNotificationSent {
@@ -152,10 +156,15 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 		starts++
 		if err != nil {
 			if ctx.Err() != nil {
+				_ = stopClient(client)
 				return nil
 			}
 			if permanentAuthError(err) {
+				_ = stopClient(client)
 				return fmt.Errorf("authentication failed: %w", err)
+			}
+			if hub != nil {
+				hub.setPhase("retrying", err.Error())
 			}
 			log.Printf("service startup failed: %v; retrying in %s", err, backoff)
 			if !sleepContext(ctx, backoff) {
@@ -169,6 +178,21 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			_ = stopClient(client)
 			return nil
 		}
+		if cfg.SetupPending && cfg.SetupKey != "" {
+			if _, identityErr := existingPrivateKey(dataDir + "/peer.json"); identityErr != nil {
+				_ = stopClient(client)
+				return fmt.Errorf("registration returned without a persistent identity: %w", identityErr)
+			}
+			registered, persistErr := persistRegisteredConfig(dataDir+"/config.json", cfg)
+			if persistErr != nil {
+				_ = stopClient(client)
+				return fmt.Errorf("persist registered configuration: %w", persistErr)
+			}
+			cfg = registered
+			disablePairing()
+			hub.updateConfig(cfg)
+			log.Printf("registration complete; setup key removed from configuration; peer identity retained")
+		}
 		backoff = cfg.runtime.reconnectInitial
 		manager := newForwardManager(ctx, cfg, client.ListenTCP)
 		manager.inboundAllowed = engineInboundAllowed
@@ -179,20 +203,52 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			}
 			return fmt.Errorf("start overlay listeners: %w", err)
 		}
+		if engineInboundAllowed {
+			if err := client.SetTCPFallback(func(port uint16) bool {
+				current := manager.autoConfig.Load()
+				return current != nil && automaticPortAllowed(*current, port)
+			}, manager.handleAutomatic); err != nil {
+				manager.Stop()
+				_ = stopClient(client)
+				return fmt.Errorf("activate automatic TCP forwarding: %w", err)
+			}
+			if cfg.ForwardMode == "automatic" {
+				log.Printf("automatic TCP forwarding active: destination=%s excluded=%d ranges=%d", cfg.AutoLocalIP, len(cfg.AutoExcludedPorts), len(cfg.AutoPortRanges))
+			}
+		}
 		udp := newUDPForwardManager(ctx, cfg, client.ListenUDP, udpStats)
+		udp.autoConfig = &manager.autoConfig
 		if err := udp.Start(cfg); err != nil {
+			_ = client.SetTCPFallback(nil, nil)
 			manager.Stop()
 			if stopErr := stopClient(client); stopErr != nil {
 				return fmt.Errorf("start UDP listeners: %v; stop client: %w", err, stopErr)
 			}
 			return fmt.Errorf("start UDP listeners: %w", err)
 		}
+		if engineInboundAllowed {
+			if err := client.SetUDPFallback(func(port uint16) bool {
+				current := manager.autoConfig.Load()
+				return current != nil && automaticPortAllowed(*current, port)
+			}, udp.handleAutomatic); err != nil {
+				udp.Stop()
+				_ = client.SetTCPFallback(nil, nil)
+				manager.Stop()
+				_ = stopClient(client)
+				return fmt.Errorf("activate automatic UDP forwarding: %w", err)
+			}
+			if cfg.ForwardMode == "automatic" {
+				log.Printf("automatic UDP forwarding active: destination=%s global_sessions=%d", cfg.AutoLocalIP, cfg.GlobalUDPSessionLimit)
+			}
+		}
 		webRequests := make(chan webRequest)
 		webCtx, stopWeb := context.WithCancel(ctx)
 		web, err := startWeb(webCtx, cfg, client.ListenTCP, webRequests, dataDir+"/web-token")
 		if err != nil {
 			stopWeb()
+			_ = client.SetUDPFallback(nil, nil)
 			udp.Stop()
+			_ = client.SetTCPFallback(nil, nil)
 			manager.Stop()
 			if stopErr := stopClient(client); stopErr != nil {
 				return fmt.Errorf("start web: %v; stop client: %w", err, stopErr)
@@ -205,12 +261,16 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 			closeSender()
 			senderDetached = true
 		}
-		restart := monitorService(ctx, client, manager, udp, web, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice, reloads, webRequests)
+		hub.setService(webRequests, ctx)
+		restart := monitorService(ctx, client, manager, udp, web, hub, cfg, processStarted, starts, restarts, &mgmConnections, &signalConnections, &connectedNotificationSent, &notice, reloads, webRequests)
 		cfg = manager.config
+		hub.clearService(cfg)
 		stopWeb()
 		web.Stop()
+		_ = client.SetUDPFallback(nil, nil)
 		udp.Stop()
 		udpStats = udp.stats
+		_ = client.SetTCPFallback(nil, nil)
 		manager.Stop()
 		forwardStats = manager.stats
 		if err := stopClient(client); err != nil {
@@ -230,7 +290,17 @@ func runService(ctx context.Context, client *embed.Client, cfg config, startup t
 	return nil
 }
 
-func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, udp *udpForwardManager, web *webService, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice, reloads <-chan os.Signal, webRequests <-chan webRequest) bool {
+func persistRegisteredConfig(path string, cfg config) (config, error) {
+	registered := cfg
+	registered.SetupPending = false
+	registered.SetupKey = ""
+	if err := writeConfigWithoutLogging(path, registered); err != nil {
+		return cfg, err
+	}
+	return registered, nil
+}
+
+func monitorService(ctx context.Context, client *embed.Client, manager *forwardManager, udp *udpForwardManager, web *webService, hub *dashboardHub, cfg config, started time.Time, starts, restarts uint64, mgmConnections, signalConnections *uint64, connectedNotificationSent *bool, notice *connectivityNotice, reloads <-chan os.Signal, webRequests <-chan webRequest) bool {
 	testCtx, stopTests := context.WithCancel(ctx)
 	var testWG sync.WaitGroup
 	var testActive atomic.Bool
@@ -259,7 +329,7 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 			log.Printf("service shutdown requested: %v", ctx.Err())
 			return false
 		case req := <-webRequests:
-			result := handleServiceWebRequest(client, manager, udp, web, req, &configHash)
+			result := handleServiceWebRequest(client, manager, udp, web, hub, req, &configHash)
 			req.reply <- result
 			cfg = manager.config
 			observedHash, _ = configFingerprint(dataDir + "/config.json")
@@ -332,6 +402,7 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 			}
 			var active int64
 			var connections, rejected, toLocal, toPeer uint64
+			manager.mu.Lock()
 			for name, c := range manager.stats {
 				a, n, r, bIn, bOut := c.active.Load(), c.connections.Load(), c.rejected.Load(), c.bytesToLocal.Load(), c.bytesToPeer.Load()
 				active += a
@@ -341,8 +412,12 @@ func monitorService(ctx context.Context, client *embed.Client, manager *forwardM
 				toPeer += bOut
 				log.Printf("forward stats: name=%s active=%d connections=%d rejected=%d bytes_to_local=%d bytes_to_peer=%d", name, a, n, r, bIn, bOut)
 			}
+			manager.mu.Unlock()
 			for name, c := range udp.stats {
 				log.Printf("UDP forward stats: name=%s active_sessions=%d sessions=%d rejected=%d bytes_to_local=%d bytes_to_peer=%d", name, c.active.Load(), c.sessions.Load(), c.rejected.Load(), c.bytesToLocal.Load(), c.bytesToPeer.Load())
+			}
+			for _, view := range udp.automaticViews() {
+				log.Printf("UDP forward stats: name=%s active_sessions=%d sessions=%d rejected=%d bytes_to_local=%d bytes_to_peer=%d", view.Name, view.Active, view.Connections, view.Rejected, view.BytesToLocal, view.BytesToPeer)
 			}
 			log.Printf("resource stats: pid=%d uptime=%s go_heap_alloc=%d go_heap_sys=%d go_goroutines=%d active_forward_connections=%d forward_connections=%d rejected_connections=%d bytes_to_local=%d bytes_to_peer=%d connected_peers=%d relays=%d mgm_connections=%d signal_connections=%d starts=%d restarts=%d", os.Getpid(), time.Since(started).Round(time.Second), mem.HeapAlloc, mem.HeapSys, runtime.NumGoroutine(), active, connections, rejected, toLocal, toPeer, connected, len(status.Relays), *mgmConnections, *signalConnections, starts, restarts)
 			boundLauncherLog(dataDir+"/launcher.log", 1<<20)
@@ -376,38 +451,90 @@ func configFingerprint(path string) ([32]byte, error) {
 	return sha256.Sum256(data), nil
 }
 
-func handleServiceWebRequest(client *embed.Client, manager *forwardManager, udp *udpForwardManager, web *webService, req webRequest, configHash *[32]byte) webResponse {
+func handleServiceWebRequest(client *embed.Client, manager *forwardManager, udp *udpForwardManager, web *webService, hub *dashboardHub, req webRequest, configHash *[32]byte) webResponse {
 	switch req.action {
 	case "status":
 		status := client.SnapshotStatus()
 		view := webStatusView{PID: os.Getpid(), UptimeSeconds: int64(time.Since(processStarted).Seconds()), ManagementConnected: status.ManagementState.Connected, SignalConnected: status.SignalState.Connected, AssignedIP: status.LocalPeerState.IP, Peers: []webPeerView{}, Forwards: []webCounterView{}}
+		view.Phase = "connected"
+		if !view.ManagementConnected || !view.SignalConnected {
+			view.Phase = "reconnecting"
+		}
+		view.Hostname = manager.config.Hostname
+		view.ForwardMode = manager.config.ForwardMode
+		if hub != nil {
+			hub.mu.RLock()
+			if hub.lanIP.IsValid() {
+				view.LANIP = hub.lanIP.String()
+			}
+			hub.mu.RUnlock()
+		}
 		if web != nil {
 			view.WebConnections = web.limited.active.Load()
 		}
 		for _, p := range status.Peers {
 			view.Peers = append(view.Peers, webPeerView{Name: p.FQDN, IP: p.IP, Connected: p.ConnStatus == embed.PeerStatusConnected, Relayed: p.Relayed})
 		}
+		manager.mu.Lock()
 		for name, c := range manager.stats {
 			view.Forwards = append(view.Forwards, webCounterView{Name: name, Protocol: "tcp", Active: c.active.Load(), Connections: c.connections.Load(), Rejected: c.rejected.Load(), BytesToLocal: c.bytesToLocal.Load(), BytesToPeer: c.bytesToPeer.Load()})
 		}
+		manager.mu.Unlock()
 		for name, c := range udp.stats {
 			view.Forwards = append(view.Forwards, webCounterView{Name: name, Protocol: "udp", Active: c.active.Load(), Connections: c.sessions.Load(), Rejected: c.rejected.Load(), BytesToLocal: c.bytesToLocal.Load(), BytesToPeer: c.bytesToPeer.Load()})
 		}
+		view.Forwards = append(view.Forwards, udp.automaticViews()...)
 		sort.Slice(view.Peers, func(i, j int) bool { return view.Peers[i].Name < view.Peers[j].Name })
 		sort.Slice(view.Forwards, func(i, j int) bool { return view.Forwards[i].Name < view.Forwards[j].Name })
 		return webResponse{value: view}
 	case "config":
 		cfg := manager.config
-		return webResponse{value: webRuleView{TCPForwards: cfg.TCPForwards, UDPForwards: cfg.UDPForwards, Echo: cfg.Echo, Notifications: cfg.notificationsEnabled(), NotificationLossAfter: cfg.NotificationLossAfter, WebPort: cfg.Web.Port}}
-	case "rules", "notifications":
-		next := manager.config
-		if req.action == "rules" {
+		if disk, _, _, err := loadConfig(dataDir + "/config.json"); err == nil {
+			cfg.Web = disk.Web
+		}
+		return webResponse{value: configView(cfg)}
+	case "connection":
+		if hub == nil {
+			return webResponse{err: fmt.Errorf("connection controls require the LAN dashboard")}
+		}
+		return hub.handle(req)
+	case "web_settings":
+		next := cloneConfig(manager.config)
+		if !req.webSettings.Enabled && !req.webSettings.LanEnabled {
+			return webResponse{err: fmt.Errorf("at least one dashboard access method must remain enabled")}
+		}
+		if next.SetupPending && !req.webSettings.LanEnabled {
+			return webResponse{err: fmt.Errorf("LAN dashboard is required during first-time setup")}
+		}
+		next.Web = req.webSettings
+		if err := next.validateRuntime(); err != nil {
+			return webResponse{err: err}
+		}
+		if err := writeConfigWithoutLogging(dataDir+"/config.json", next); err != nil {
+			return webResponse{err: err}
+		}
+		*configHash, _ = configFingerprint(dataDir + "/config.json")
+		log.Printf("dashboard settings saved; restart required to change access methods or port")
+		return webResponse{value: map[string]bool{"restart_required": true}}
+	case "rules", "notifications", "forwarding":
+		if disk, _, _, err := loadConfig(dataDir + "/config.json"); err == nil && disk.Web != manager.config.Web {
+			return webResponse{err: fmt.Errorf("dashboard access settings are pending; restart before changing other settings")}
+		}
+		next := cloneConfig(manager.config)
+		switch req.action {
+		case "rules":
 			next.TCPForwards = req.rules
 			next.Echo = req.echo
-		} else {
+		case "notifications":
 			enabled := req.notifications
 			next.Notifications = &enabled
 			next.NotificationLossAfter = req.lossAfter
+		case "forwarding":
+			next.ForwardMode = req.forwardMode
+			next.ManualOverrides = req.manualOverrides
+			next.AutoExcludedPorts = req.autoExcludedPorts
+			next.AutoPortRanges = req.autoPortRanges
+			next.AutoLocalIP = req.autoLocalIP
 		}
 		if err := next.validateRuntime(); err != nil {
 			return webResponse{err: err}

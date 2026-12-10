@@ -1,20 +1,55 @@
 --- a/client/embed/embed.go
 +++ b/client/embed/embed.go
-@@ -91,0 +92,3 @@
+@@ -26,6 +26,7 @@
+ 	"github.com/netbirdio/netbird/shared/management/domain"
+ 	mgmProto "github.com/netbirdio/netbird/shared/management/proto"
+ 	"github.com/netbirdio/netbird/util/capture"
++	wgnetstack "github.com/netbirdio/wireguard-go/tun/netstack"
+ )
+ 
+ var (
+@@ -89,6 +90,9 @@
+ 	DisableIPv6 bool
+ 	// BlockInbound blocks all inbound connections from peers
+ 	BlockInbound bool
 +	// DisableSSHServer prevents the embedded SSH server from being enabled by
 +	// a stored profile. A forced MDM policy that re-enables it fails startup.
 +	DisableSSHServer bool
-@@ -213,0 +217 @@
+ 	// EnableRosenpass enables the Rosenpass post-quantum key exchange.
+ 	EnableRosenpass bool
+ 	// RosenpassPermissive lets a Rosenpass-enabled peer still connect to peers
+@@ -211,6 +215,7 @@
+ 	}
+ 
+ 	t := true
 +	f := false
-@@ -230,0 +235,3 @@
+ 	var config *profilemanager.Config
+ 	input := profilemanager.ConfigInput{
+ 		ConfigPath:          opts.ConfigPath,
+@@ -228,6 +233,9 @@
+ 		DNSLabels:           parsedLabels,
+ 		NATExternalIPs:      opts.NATExternalIPs,
+ 	}
 +	if opts.DisableSSHServer {
 +		input.ServerSSHAllowed = &f
 +	}
-@@ -242,0 +250,3 @@
+ 	if opts.ConfigPath != "" {
+ 		config, err = profilemanager.UpdateOrCreateConfig(input)
+ 	} else {
+@@ -240,6 +248,9 @@
+ 	// MDM policy explicitly so a forced ManagementURL / PSK / other
+ 	// managed key takes effect on this embedded engine instance.
+ 	config.ApplyMDMPolicy(mdm.NewLoader(nil).Load())
 +	if opts.DisableSSHServer && config.ServerSSHAllowed != nil && *config.ServerSSHAllowed {
 +		return nil, fmt.Errorf("embedded SSH server is forbidden by this client")
 +	}
-@@ -298,0 +309,13 @@
+ 
+ 	if opts.PrivateKey != "" && opts.PrivateKey != config.PrivateKey {
+ 		config.PrivateKey = opts.PrivateKey
+@@ -296,16 +307,32 @@
+ 
+ 	//nolint:staticcheck
+ 	ctx = context.WithValue(ctx, system.DeviceNameCtxKey, c.deviceName)
 +	authCtx, cancelAuth := context.WithCancel(ctx)
 +	authDone := make(chan struct{})
 +	go func() {
@@ -28,22 +63,73 @@
 +		close(authDone)
 +		cancelAuth()
 +	}()
-@@ -300 +323 @@
+ 
 -	authClient, err := auth.NewAuth(ctx, c.config.PrivateKey, c.config.ManagementURL, c.config)
 +	authClient, err := auth.NewAuth(authCtx, c.config.PrivateKey, c.config.ManagementURL, c.config)
-@@ -306 +329 @@
+ 	if err != nil {
+ 		return fmt.Errorf("create auth client: %w", err)
+ 	}
+ 	defer authClient.Close()
+ 
 -	if err, _ := authClient.Login(ctx, c.setupKey, c.jwtToken); err != nil {
 +	if err, _ := authClient.Login(authCtx, c.setupKey, c.jwtToken); err != nil {
-@@ -308,0 +332,3 @@
+ 		return fmt.Errorf("login: %w", err)
+ 	}
 +	if err := startCtx.Err(); err != nil {
 +		return err
 +	}
-@@ -523,0 +550,5 @@
+ 	var connectOpts []internal.ConnectClientOption
+ 	if c.inMemoryState {
+ 		connectOpts = append(connectOpts, internal.WithInMemoryState())
+@@ -411,6 +438,36 @@
+ 	return c.Dial(ctx, network, address)
+ }
+ 
++// SetTCPFallback handles connections for ports without an exact listener.
++// NetBird's userspace firewall filters packets before they reach this hook.
++func (c *Client) SetTCPFallback(allow func(uint16) bool, handle func(net.Conn, uint16)) error {
++	nsnet, _, err := c.getNet()
++	if err != nil {
++		return err
++	}
++	if allow == nil || handle == nil {
++		nsnet.SetTCPFallback(nil)
++	} else {
++		nsnet.SetTCPFallback(&wgnetstack.TCPFallback{AcceptPort: allow, Handle: handle})
++	}
++	return nil
 +}
 +
++// SetUDPFallback handles UDP flows for ports without an exact listener.
++// NetBird's userspace ACL firewall filters packets before this hook.
++func (c *Client) SetUDPFallback(allow func(uint16) bool, handle func(net.Conn, uint16)) error {
++	nsnet, _, err := c.getNet()
++	if err != nil {
++		return err
++	}
++	if allow == nil || handle == nil {
++		nsnet.SetUDPFallback(nil)
++	} else {
++		nsnet.SetUDPFallback(&wgnetstack.UDPFallback{AcceptPort: allow, Handle: handle})
++	}
++	return nil
++}
++
+ // ListenTCP listens on the given address in the netbird network.
+ // Not applicable if the userspace networking mode is disabled.
+ func (c *Client) ListenTCP(address string) (net.Listener, error) {
+@@ -523,6 +580,11 @@
+ 	return c.recorder.GetFullStatus(), nil
+ }
+ 
 +// SnapshotStatus reads connection state without running network health probes.
 +func (c *Client) SnapshotStatus() peer.FullStatus {
 +	return c.recorder.GetFullStatus()
++}
++
+ // GetLatestSyncResponse returns the latest sync response from the management server.
+ func (c *Client) GetLatestSyncResponse() (*mgmProto.SyncResponse, error) {
+ 	engine, err := c.getEngine()
 --- a/client/system/info_freebsd.go
 +++ b/client/system/info_freebsd.go
 @@ -1 +1 @@

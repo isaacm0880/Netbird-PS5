@@ -22,6 +22,12 @@ const dataDir = "/data/netbird"
 const caPath = dataDir + "/ca-certificates.crt"
 
 type config struct {
+	SetupPending          bool               `json:"setup_pending"`
+	ForwardMode           string             `json:"forward_mode"`
+	ManualOverrides       bool               `json:"manual_overrides"`
+	AutoExcludedPorts     []int              `json:"auto_excluded_ports"`
+	AutoPortRanges        []portRange        `json:"auto_port_ranges"`
+	AutoLocalIP           string             `json:"auto_local_ip"`
 	ManagementURL         string             `json:"management_url"`
 	SetupKey              string             `json:"setup_key"`
 	Hostname              string             `json:"hostname"`
@@ -51,10 +57,46 @@ type config struct {
 
 func (cfg config) notificationsEnabled() bool { return cfg.Notifications == nil || *cfg.Notifications }
 
+func serviceInbound(cfg config) bool {
+	if cfg.Web.Enabled {
+		return true
+	}
+	if cfg.ForwardMode == "automatic" {
+		return true
+	}
+	if cfg.ForwardMode == "disabled" {
+		return false
+	}
+	return len(cfg.TCPForwards) > 0 || len(cfg.UDPForwards) > 0 || cfg.Echo.Enabled
+}
+
+func cloneConfig(cfg config) config {
+	cfg.TCPForwards = append([]forwardConfig(nil), cfg.TCPForwards...)
+	cfg.UDPForwards = append([]udpForwardConfig(nil), cfg.UDPForwards...)
+	cfg.AutoExcludedPorts = append([]int(nil), cfg.AutoExcludedPorts...)
+	cfg.AutoPortRanges = append([]portRange(nil), cfg.AutoPortRanges...)
+	if cfg.Notifications != nil {
+		enabled := *cfg.Notifications
+		cfg.Notifications = &enabled
+	}
+	return cfg
+}
+
 // TCP listeners and Go notification settings can change while the engine runs.
 // Identity, logging, reconnect policy and resource limits require a restart.
 func reloadableConfig(current, next config) error {
+	udpActive := func(c config) bool {
+		return c.ForwardMode != "disabled" && (c.ForwardMode != "automatic" || c.ManualOverrides)
+	}
+	if len(current.UDPForwards) > 0 && udpActive(current) != udpActive(next) {
+		return errors.New("changing UDP manual listener activation requires a full service restart")
+	}
 	current.TCPForwards, next.TCPForwards = nil, nil
+	current.ForwardMode, next.ForwardMode = "", ""
+	current.ManualOverrides, next.ManualOverrides = false, false
+	current.AutoExcludedPorts, next.AutoExcludedPorts = nil, nil
+	current.AutoPortRanges, next.AutoPortRanges = nil, nil
+	current.AutoLocalIP, next.AutoLocalIP = "", ""
 	current.Echo, next.Echo = echoConfig{}, echoConfig{}
 	current.Notifications, next.Notifications = nil, nil
 	current.NotificationLossAfter, next.NotificationLossAfter = "", ""
@@ -74,6 +116,11 @@ type forwardConfig struct {
 	idleTimeout    time.Duration
 }
 
+type portRange struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
 type echoConfig struct {
 	Enabled        bool `json:"enabled"`
 	Port           int  `json:"port"`
@@ -90,8 +137,9 @@ type udpForwardConfig struct {
 }
 
 type webConfig struct {
-	Enabled bool `json:"enabled"`
-	Port    int  `json:"port"`
+	Enabled    bool `json:"enabled"`
+	LanEnabled bool `json:"lan_enabled"`
+	Port       int  `json:"port"`
 }
 
 type outboundTestConfig struct {
@@ -145,7 +193,7 @@ func loadConfig(path string) (config, time.Duration, time.Duration, error) {
 	}
 	if strings.TrimSpace(cfg.SetupKey) == "" {
 		cfg.SetupKey = ""
-		if _, err := existingPrivateKey(filepath.Join(filepath.Dir(path), "peer.json")); err != nil {
+		if _, err := existingPrivateKey(filepath.Join(filepath.Dir(path), "peer.json")); err != nil && !cfg.SetupPending {
 			return cfg, 0, 0, fmt.Errorf("setup_key is required for first registration: %w", err)
 		}
 	}
@@ -160,6 +208,16 @@ func loadConfig(path string) (config, time.Duration, time.Duration, error) {
 	}
 	if cfg.Mode != "diagnostic" && cfg.Mode != "service" {
 		return cfg, 0, 0, errors.New("mode must be diagnostic or service")
+	}
+	if cfg.ForwardMode == "" {
+		if cfg.SetupPending {
+			cfg.ForwardMode = "automatic"
+		} else {
+			cfg.ForwardMode = "manual"
+		}
+	}
+	if cfg.ForwardMode != "automatic" && cfg.ForwardMode != "manual" && cfg.ForwardMode != "disabled" {
+		return cfg, 0, 0, errors.New("forward_mode must be automatic, manual or disabled")
 	}
 	if cfg.StartupTimeout == "" {
 		cfg.StartupTimeout = "90s"
@@ -229,6 +287,36 @@ func validateLocalAddress(address string) error {
 
 func (cfg *config) validateRuntime() error {
 	var err error
+	if cfg.ForwardMode == "" {
+		cfg.ForwardMode = "manual"
+	}
+	if cfg.ForwardMode != "automatic" && cfg.ForwardMode != "manual" && cfg.ForwardMode != "disabled" {
+		return errors.New("forward_mode must be automatic, manual or disabled")
+	}
+	if cfg.ForwardMode == "automatic" && cfg.Mode != "service" {
+		return errors.New("automatic forwarding requires service mode")
+	}
+	if cfg.AutoLocalIP == "" {
+		cfg.AutoLocalIP = "127.0.0.1"
+	}
+	if err := validateLocalAddress(net.JoinHostPort(cfg.AutoLocalIP, "1")); err != nil {
+		return fmt.Errorf("auto_local_ip: %w", err)
+	}
+	if len(cfg.AutoExcludedPorts) > 128 || len(cfg.AutoPortRanges) > 16 {
+		return errors.New("too many automatic port exclusions or ranges")
+	}
+	seenExcluded := make(map[int]bool)
+	for _, port := range cfg.AutoExcludedPorts {
+		if !validPort(port) || seenExcluded[port] {
+			return errors.New("auto_excluded_ports must contain unique valid ports")
+		}
+		seenExcluded[port] = true
+	}
+	for _, r := range cfg.AutoPortRanges {
+		if !validPort(r.From) || !validPort(r.To) || r.From > r.To {
+			return errors.New("auto_port_ranges must contain valid inclusive ranges")
+		}
+	}
 	if cfg.GlobalConnectionLimit == 0 {
 		cfg.GlobalConnectionLimit = 32
 	}
@@ -367,7 +455,7 @@ func (cfg *config) validateRuntime() error {
 	} else if cfg.Echo.Port != 0 {
 		return errors.New("echo port set while echo is disabled")
 	}
-	if cfg.Web.Enabled {
+	if cfg.Web.Enabled || cfg.Web.LanEnabled {
 		if cfg.Mode != "service" {
 			return errors.New("web interface requires service mode")
 		}
@@ -379,6 +467,12 @@ func (cfg *config) validateRuntime() error {
 		}
 	} else if cfg.Web.Port != 0 {
 		return errors.New("web.port set while web is disabled")
+	}
+	if cfg.ForwardMode == "disabled" && cfg.ManualOverrides {
+		return errors.New("manual_overrides requires automatic forwarding")
+	}
+	if cfg.ManualOverrides && cfg.ForwardMode != "automatic" {
+		return errors.New("manual_overrides requires automatic forwarding")
 	}
 	if cfg.OutboundTest.Enabled {
 		host, port, err := net.SplitHostPort(cfg.OutboundTest.Address)

@@ -134,6 +134,8 @@ require (
 
 replace github.com/netbirdio/netbird => ../../toolchain/netbird
 
+replace github.com/netbirdio/wireguard-go => ../../toolchain/wireguard-go
+
 replace golang.zx2c4.com/wireguard/wgctrl => ../../toolchain/wgctrl
 
 replace github.com/cloudflare/circl => codeberg.org/cunicu/circl v0.0.0-20230801113412-fec58fc7b5f6

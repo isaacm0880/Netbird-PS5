@@ -1,0 +1,100 @@
+--- a/tun/netstack/tun.go
++++ b/tun/netstack/tun.go
+@@ -21,6 +21,7 @@
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"syscall"
+ 	"time"
+ 
+@@ -42,6 +43,8 @@
+ )
+ 
+ type netTun struct {
++	autoTCP        atomic.Pointer[TCPFallback]
++	autoUDP        atomic.Pointer[UDPFallback]
+ 	ep             *channel.Endpoint
+ 	stack          *stack.Stack
+ 	events         chan tun.Event
+@@ -55,6 +58,28 @@
+ 
+ type Net netTun
+ 
++// TCPFallback receives SYNs for ports without an exact TCP listener. The
++// caller must enforce its own resource limits and close every accepted conn.
++type TCPFallback struct {
++	AcceptPort func(uint16) bool
++	Handle     func(net.Conn, uint16)
++}
++
++func (net *Net) SetTCPFallback(handler *TCPFallback) {
++	(*netTun)(net).autoTCP.Store(handler)
++}
++
++// UDPFallback receives flows for ports without an exact UDP listener.
++// The callback must close the connection and enforce session limits.
++type UDPFallback struct {
++	AcceptPort func(uint16) bool
++	Handle     func(net.Conn, uint16)
++}
++
++func (net *Net) SetUDPFallback(handler *UDPFallback) {
++	(*netTun)(net).autoUDP.Store(handler)
++}
++
+ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device, *Net, error) {
+ 	opts := stack.Options{
+ 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+@@ -69,6 +94,51 @@
+ 		dnsServers:     dnsServers,
+ 		mtu:            mtu,
+ 	}
++	forwarder := tcp.NewForwarder(dev.stack, 0, 128, func(req *tcp.ForwarderRequest) {
++		id := req.ID()
++		handler := dev.autoTCP.Load()
++		if handler == nil || handler.AcceptPort == nil || handler.Handle == nil || !handler.AcceptPort(id.LocalPort) {
++			req.Complete(true)
++			return
++		}
++		var queue waiter.Queue
++		endpoint, err := req.CreateEndpoint(&queue)
++		req.Complete(err != nil)
++		if err != nil {
++			return
++		}
++		handler.Handle(gonet.NewTCPConn(&queue, endpoint), id.LocalPort)
++	})
++	// gVisor calls the default only after exact listeners fail demultiplexing.
++	// Install it before the stack starts; hot changes update only the callback.
++	dev.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
++		handler := dev.autoTCP.Load()
++		if handler == nil || handler.AcceptPort == nil || handler.Handle == nil || !handler.AcceptPort(id.LocalPort) {
++			return false
++		}
++		return forwarder.HandlePacket(id, pkt)
++	})
++	udpForwarder := udp.NewForwarder(dev.stack, func(req *udp.ForwarderRequest) bool {
++		id := req.ID()
++		handler := dev.autoUDP.Load()
++		if handler == nil || handler.AcceptPort == nil || handler.Handle == nil || !handler.AcceptPort(id.LocalPort) {
++			return false
++		}
++		var queue waiter.Queue
++		endpoint, err := req.CreateEndpoint(&queue)
++		if err != nil {
++			return false
++		}
++		handler.Handle(gonet.NewUDPConn(&queue, endpoint), id.LocalPort)
++		return true
++	})
++	dev.stack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
++		handler := dev.autoUDP.Load()
++		if handler == nil || handler.AcceptPort == nil || handler.Handle == nil || !handler.AcceptPort(id.LocalPort) {
++			return false
++		}
++		return udpForwarder.HandlePacket(id, pkt)
++	})
+ 	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // TCP SACK is disabled by default
+ 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
+ 	if tcpipErr != nil {

@@ -30,7 +30,7 @@ type lineRedactor struct {
 	pending string
 }
 
-var startupSecret string
+var startupSecret atomic.Value // string; read by startup and service goroutines
 var savedSender *os.File
 var startupNotificationsEnabled = true
 
@@ -67,6 +67,12 @@ func (w *lineRedactor) redact(value string) string {
 	return strings.ReplaceAll(value, w.secret, "[REDACTED]")
 }
 
+func (w *lineRedactor) SetSecret(secret string) {
+	w.mu.Lock()
+	w.secret = secret
+	w.mu.Unlock()
+}
+
 func main() {
 	if err := run(); err != nil {
 		var errno syscall.Errno
@@ -95,8 +101,8 @@ func startupReport(format string, args ...any) {
 		}
 	}
 	line := fmt.Sprintf("netbird-ps5: %s pid=%d%s %s\n", time.Now().UTC().Format(time.RFC3339Nano), os.Getpid(), elapsed, fmt.Sprintf(format, args...))
-	if startupSecret != "" {
-		line = strings.ReplaceAll(line, startupSecret, "[REDACTED]")
+	if secret, ok := startupSecret.Load().(string); ok && secret != "" {
+		line = strings.ReplaceAll(line, secret, "[REDACTED]")
 	}
 	_, _ = os.Stderr.WriteString(line)
 	if fd, err := strconv.Atoi(os.Getenv("PS5_SENDER_FD")); err == nil && fd >= 3 {
@@ -153,12 +159,17 @@ func run() (runErr error) {
 		startupReport("stage=native_lock verified fd=%d", fd)
 	}
 	startupReport("stage=config_load begin")
+	if created, err := ensureDefaultConfig(dataDir + "/config.json"); err != nil {
+		return fmt.Errorf("initialize configuration: %w", err)
+	} else if created {
+		startupReport("stage=config_created first_install=true")
+	}
 	cfg, startup, diagnostic, err := loadConfig(dataDir + "/config.json")
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
 	startupReport("stage=config_load complete mode=%s", cfg.Mode)
-	startupSecret = cfg.SetupKey
+	startupSecret.Store(cfg.SetupKey)
 	startupNotificationsEnabled = cfg.notificationsEnabled()
 	if cfg.Notifications == nil {
 		startupReport("notification configuration: enabled=true source=default")
@@ -215,6 +226,24 @@ func run() (runErr error) {
 		return err
 	}
 	log.Printf("userspace WireGuard/netstack selected; kernel TUN, host routes, and NAT mapping disabled")
+	if cfg.Mode == "service" {
+		ctx, stopSignal := context.WithCancel(context.Background())
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+		defer func() { signal.Stop(signals); stopSignal() }()
+		go func() {
+			select {
+			case sig := <-signals:
+				startupReport("signal: received=%s; cancelling service and reconnect loops", sig)
+				stopSignal()
+			case <-ctx.Done():
+			}
+		}()
+		reloads := make(chan os.Signal, 1)
+		signal.Notify(reloads, syscall.SIGHUP)
+		defer signal.Stop(reloads)
+		return runManaged(ctx, cfg, startup, redactor, reloads)
+	}
 	var privateKey string
 	if cfg.SetupKey == "" {
 		privateKey, err = existingPrivateKey(dataDir + "/peer.json")
@@ -232,7 +261,7 @@ func run() (runErr error) {
 		DeviceName: cfg.Hostname, SetupKey: cfg.SetupKey, PrivateKey: privateKey, ManagementURL: cfg.ManagementURL,
 		ConfigPath: dataDir + "/peer.json", StatePath: dataDir + "/state.json",
 		LogLevel: cfg.LogLevel, LogOutput: redactor,
-		DisableClientRoutes: true, BlockInbound: len(cfg.TCPForwards) == 0 && len(cfg.UDPForwards) == 0 && !cfg.Echo.Enabled && !cfg.Web.Enabled, BlockLANAccess: true,
+		DisableClientRoutes: true, BlockInbound: !serviceInbound(cfg), BlockLANAccess: true,
 		DisableSSHServer: true,
 	})
 	if err != nil {
@@ -254,12 +283,6 @@ func run() (runErr error) {
 		}
 	}()
 	startupReport("stage=signal_setup complete")
-	if cfg.Mode == "service" {
-		reloads := make(chan os.Signal, 1)
-		signal.Notify(reloads, syscall.SIGHUP)
-		defer signal.Stop(reloads)
-		return runService(ctx, client, cfg, startup, reloads)
-	}
 	return runDiagnostic(ctx, client, cfg, startup, diagnostic)
 }
 

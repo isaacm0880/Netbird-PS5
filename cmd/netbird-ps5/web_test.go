@@ -114,15 +114,17 @@ func TestWebTokenRejectsSymlinkAndWeakPermissions(t *testing.T) {
 }
 
 func TestLimitedWebConnectionReleasesOnce(t *testing.T) {
-	left,right:=net.Pipe()
+	left, right := net.Pipe()
 	defer right.Close()
-	owner:=&limitListener{sem:make(chan struct{},1)}
-	owner.sem<-struct{}{}
+	owner := &limitListener{sem: make(chan struct{}, 1)}
+	owner.sem <- struct{}{}
 	owner.active.Store(1)
-	c:=&limitConn{Conn:left,owner:owner}
+	c := &limitConn{Conn: left, owner: owner}
 	_ = c.Close()
 	_ = c.Close()
-	if owner.active.Load()!=0 || len(owner.sem)!=0 { t.Fatal("web connection slot leaked or released twice") }
+	if owner.active.Load() != 0 || len(owner.sem) != 0 {
+		t.Fatal("web connection slot leaked or released twice")
+	}
 }
 
 func TestWebLogTailFiltersSecrets(t *testing.T) {

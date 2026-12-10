@@ -73,29 +73,35 @@ type forwardManager struct {
 	listeners      map[int]*liveListener
 	connections    map[net.Conn]struct{}
 	stats          map[string]*forwardCounters
+	autoLive       map[int]*liveListener
+	autoConfig     atomic.Pointer[config]
 	wg             sync.WaitGroup
 	inboundAllowed bool
 }
 
 func newForwardManager(parent context.Context, cfg config, listen func(string) (net.Listener, error)) *forwardManager {
 	ctx, cancel := context.WithCancel(parent)
-	return &forwardManager{ctx: ctx, cancel: cancel, config: cfg, runtime: cfg.runtime, listen: listen, global: make(chan struct{}, cfg.GlobalConnectionLimit), listeners: make(map[int]*liveListener), connections: make(map[net.Conn]struct{}), stats: make(map[string]*forwardCounters), inboundAllowed: len(cfg.TCPForwards) != 0 || cfg.Echo.Enabled}
+	m := &forwardManager{ctx: ctx, cancel: cancel, config: cfg, runtime: cfg.runtime, listen: listen, global: make(chan struct{}, cfg.GlobalConnectionLimit), listeners: make(map[int]*liveListener), autoLive: make(map[int]*liveListener), connections: make(map[net.Conn]struct{}), stats: make(map[string]*forwardCounters), inboundAllowed: serviceInbound(cfg)}
+	m.autoConfig.Store(&cfg)
+	return m
 }
 
 func (m *forwardManager) specs(cfg config) []listenerSpec {
 	var specs []listenerSpec
-	for _, f := range cfg.TCPForwards {
-		stats := m.stats[f.Name]
-		if stats == nil {
-			stats = &forwardCounters{}
+	if cfg.ForwardMode != "disabled" && (cfg.ForwardMode == "" || cfg.ForwardMode == "manual" || cfg.ManualOverrides) {
+		for _, f := range cfg.TCPForwards {
+			stats := m.stats[f.Name]
+			if stats == nil {
+				stats = &forwardCounters{}
+			}
+			idle := f.idleTimeout
+			if idle == 0 {
+				idle = m.runtime.idleTimeout
+			}
+			specs = append(specs, listenerSpec{name: f.Name, port: f.NetbirdPort, target: f.LocalAddress, limit: f.MaxConnections, idle: idle, counters: stats})
 		}
-		idle := f.idleTimeout
-		if idle == 0 {
-			idle = m.runtime.idleTimeout
-		}
-		specs = append(specs, listenerSpec{name: f.Name, port: f.NetbirdPort, target: f.LocalAddress, limit: f.MaxConnections, idle: idle, counters: stats})
 	}
-	if cfg.Echo.Enabled {
+	if cfg.Echo.Enabled && cfg.ForwardMode != "disabled" {
 		stats := m.stats["echo"]
 		if stats == nil {
 			stats = &forwardCounters{}
@@ -131,8 +137,10 @@ func (m *forwardManager) ReloadForwarding(next config) error {
 	if m.ctx.Err() != nil {
 		return m.ctx.Err()
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	specs := m.specs(next)
-	if !m.inboundAllowed && len(specs) != 0 {
+	if !m.inboundAllowed && (len(specs) != 0 || next.ForwardMode == "automatic") {
 		return fmt.Errorf("enabling inbound traffic requires a full service restart")
 	}
 	wanted := make(map[int]listenerSpec, len(specs))
@@ -176,6 +184,7 @@ func (m *forwardManager) ReloadForwarding(next config) error {
 		m.stats[spec.name] = spec.counters
 	}
 	m.config = next
+	m.autoConfig.Store(&next)
 	return nil
 }
 
@@ -194,68 +203,72 @@ func (m *forwardManager) accept(live *liveListener) {
 			continue
 		}
 		spec := *live.spec.Load()
-		select {
-		case m.global <- struct{}{}:
-		default:
-			if rejected := spec.counters.rejected.Add(1); rejected == 1 || rejected%16 == 0 {
-				log.Printf("connection rejected: name=%s port=%d reason=global_limit active=%d limit=%d rejected=%d", spec.name, spec.port, len(m.global), cap(m.global), rejected)
-			}
-			conn.Close()
-			continue
+		m.handleAccepted(conn, spec, live)
+	}
+}
+
+func (m *forwardManager) handleAccepted(conn net.Conn, spec listenerSpec, live *liveListener) {
+	select {
+	case m.global <- struct{}{}:
+	default:
+		if rejected := spec.counters.rejected.Add(1); rejected == 1 || rejected%16 == 0 {
+			log.Printf("connection rejected: name=%s port=%d reason=global_limit active=%d limit=%d rejected=%d", spec.name, spec.port, len(m.global), cap(m.global), rejected)
 		}
-		if live.active.Add(1) > int64(spec.limit) {
-			live.active.Add(-1)
-			<-m.global
-			if rejected := spec.counters.rejected.Add(1); rejected == 1 || rejected%16 == 0 {
-				log.Printf("connection rejected: name=%s port=%d reason=per_port_limit active=%d limit=%d rejected=%d", spec.name, spec.port, live.active.Load(), spec.limit, rejected)
-			}
-			conn.Close()
-			continue
+		conn.Close()
+		return
+	}
+	if live.active.Add(1) > int64(spec.limit) {
+		live.active.Add(-1)
+		<-m.global
+		if rejected := spec.counters.rejected.Add(1); rejected == 1 || rejected%16 == 0 {
+			log.Printf("connection rejected: name=%s port=%d reason=per_port_limit active=%d limit=%d rejected=%d", spec.name, spec.port, live.active.Load(), spec.limit, rejected)
 		}
-		m.mu.Lock()
-		if m.ctx.Err() != nil {
+		conn.Close()
+		return
+	}
+	m.mu.Lock()
+	if m.ctx.Err() != nil {
+		m.mu.Unlock()
+		live.active.Add(-1)
+		<-m.global
+		conn.Close()
+		return
+	}
+	m.connections[conn] = struct{}{}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	spec.counters.active.Add(1)
+	id := spec.counters.connections.Add(1)
+	go func() {
+		defer m.wg.Done()
+		progress := &connectionProgress{}
+		progress.activity()
+		progress.lastRead.Store(progress.lastIO.Load())
+		progress.lastWrite.Store(progress.lastIO.Load())
+		watchDone := make(chan struct{})
+		watchExited := make(chan struct{})
+		go func() { defer close(watchExited); watchConnection(watchDone, spec.name, id, progress) }()
+		started := time.Now()
+		log.Printf("connection started: name=%s id=%d peer=%s", spec.name, id, conn.RemoteAddr())
+		defer func() {
+			close(watchDone)
+			<-watchExited
+			log.Printf("connection finished: name=%s id=%d duration=%s bytes_to_local=%d bytes_to_peer=%d", spec.name, id,
+				time.Since(started).Round(time.Millisecond), progress.toLocal.Load(), progress.toPeer.Load())
+			conn.Close()
+			m.mu.Lock()
+			delete(m.connections, conn)
 			m.mu.Unlock()
+			spec.counters.active.Add(-1)
 			live.active.Add(-1)
 			<-m.global
-			conn.Close()
+		}()
+		if spec.echo {
+			m.echo(conn, spec.counters, progress, id)
 			return
 		}
-		m.connections[conn] = struct{}{}
-		m.mu.Unlock()
-		spec.counters.active.Add(1)
-		id := spec.counters.connections.Add(1)
-		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
-			progress := &connectionProgress{}
-			progress.activity()
-			progress.lastRead.Store(progress.lastIO.Load())
-			progress.lastWrite.Store(progress.lastIO.Load())
-			watchDone := make(chan struct{})
-			watchExited := make(chan struct{})
-			go func() { defer close(watchExited); watchConnection(watchDone, spec.name, id, progress) }()
-			started := time.Now()
-			log.Printf("connection started: name=%s id=%d peer=%s", spec.name, id, conn.RemoteAddr())
-			defer func() {
-				close(watchDone)
-				<-watchExited
-				log.Printf("connection finished: name=%s id=%d duration=%s bytes_to_local=%d bytes_to_peer=%d", spec.name, id,
-					time.Since(started).Round(time.Millisecond), progress.toLocal.Load(), progress.toPeer.Load())
-				conn.Close()
-				m.mu.Lock()
-				delete(m.connections, conn)
-				m.mu.Unlock()
-				spec.counters.active.Add(-1)
-				live.active.Add(-1)
-				<-m.global
-			}()
-			if spec.echo {
-				m.echo(conn, spec.counters, progress, id)
-				return
-			}
-			m.proxy(conn, spec, progress, id)
-		}()
-	}
+		m.proxy(conn, spec, progress, id)
+	}()
 }
 
 func (m *forwardManager) track(conn net.Conn) bool {

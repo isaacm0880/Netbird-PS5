@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,13 +23,24 @@ import (
 )
 
 type webRequest struct {
-	action        string
-	rules         []forwardConfig
-	echo          echoConfig
-	notifications bool
-	lossAfter     string
-	reply         chan webResponse
+	action            string
+	setup             setupInput
+	rules             []forwardConfig
+	echo              echoConfig
+	forwardMode       string
+	manualOverrides   bool
+	autoExcludedPorts []int
+	autoPortRanges    []portRange
+	autoLocalIP       string
+	webSettings       webConfig
+	control           string
+	notifications     bool
+	lossAfter         string
+	reply             chan webResponse
 }
+
+var dashboardToken atomic.Value // string shared by LAN and overlay servers
+var dashboardAuthEpoch atomic.Uint64
 
 type webResponse struct {
 	value any
@@ -36,12 +48,33 @@ type webResponse struct {
 }
 
 type webRuleView struct {
+	SetupPending          bool               `json:"setup_pending"`
+	Hostname              string             `json:"hostname"`
+	ManagementURL         string             `json:"management_url"`
+	ForwardMode           string             `json:"forward_mode"`
+	ManualOverrides       bool               `json:"manual_overrides"`
+	AutoExcludedPorts     []int              `json:"auto_excluded_ports"`
+	AutoPortRanges        []portRange        `json:"auto_port_ranges"`
+	AutoLocalIP           string             `json:"auto_local_ip"`
+	AutomaticTCPAvailable bool               `json:"automatic_tcp_available"`
+	AutomaticUDPAvailable bool               `json:"automatic_udp_available"`
+	WebLANEnabled         bool               `json:"web_lan_enabled"`
+	WebEnabled            bool               `json:"web_enabled"`
 	TCPForwards           []forwardConfig    `json:"tcp_forwards"`
 	UDPForwards           []udpForwardConfig `json:"udp_forwards"`
 	Echo                  echoConfig         `json:"echo"`
 	Notifications         bool               `json:"notifications"`
 	NotificationLossAfter string             `json:"notification_loss_after"`
 	WebPort               int                `json:"web_port"`
+}
+
+func configView(cfg config) webRuleView {
+	return webRuleView{SetupPending: cfg.SetupPending, Hostname: cfg.Hostname, ManagementURL: cfg.ManagementURL,
+		ForwardMode: cfg.ForwardMode, ManualOverrides: cfg.ManualOverrides, AutoExcludedPorts: cfg.AutoExcludedPorts,
+		AutoPortRanges: cfg.AutoPortRanges, AutoLocalIP: cfg.AutoLocalIP, AutomaticTCPAvailable: true,
+		AutomaticUDPAvailable: true, WebLANEnabled: cfg.Web.LanEnabled, WebEnabled: cfg.Web.Enabled,
+		TCPForwards: cfg.TCPForwards, UDPForwards: cfg.UDPForwards, Echo: cfg.Echo,
+		Notifications: cfg.notificationsEnabled(), NotificationLossAfter: cfg.NotificationLossAfter, WebPort: cfg.Web.Port}
 }
 
 type webPeerView struct {
@@ -62,6 +95,11 @@ type webCounterView struct {
 }
 
 type webStatusView struct {
+	Phase               string           `json:"phase"`
+	Error               string           `json:"error,omitempty"`
+	LANIP               string           `json:"lan_ip"`
+	Hostname            string           `json:"hostname"`
+	ForwardMode         string           `json:"forward_mode"`
 	PID                 int              `json:"pid"`
 	UptimeSeconds       int64            `json:"uptime_seconds"`
 	WebConnections      int64            `json:"web_connections"`
@@ -70,6 +108,13 @@ type webStatusView struct {
 	AssignedIP          string           `json:"assigned_ip"`
 	Peers               []webPeerView    `json:"peers"`
 	Forwards            []webCounterView `json:"forwards"`
+}
+
+type setupInput struct {
+	Hostname      string `json:"hostname"`
+	ManagementURL string `json:"management_url"`
+	SetupKey      string `json:"setup_key"`
+	ForwardMode   string `json:"forward_mode"`
 }
 
 type webService struct {
@@ -87,8 +132,8 @@ type limitListener struct {
 
 type limitConn struct {
 	net.Conn
-	owner *limitListener
-	once  sync.Once
+	owner    *limitListener
+	once     sync.Once
 	closeErr error
 }
 
@@ -160,6 +205,44 @@ func webToken(path string) (string, error) {
 	return value, nil
 }
 
+func rotateWebToken(path string) (string, error) {
+	if _, err := webToken(path); err != nil {
+		return "", err
+	}
+	bytes := make([]byte, 32)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+	value := hex.EncodeToString(bytes)
+	f, err := os.CreateTemp(filepath.Dir(path), ".web-token-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if _, err := io.WriteString(f, value+"\n"); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return "", err
+	}
+	log.Printf("web authentication token rotated; token value is not logged")
+	dashboardToken.Store(value)
+	dashboardAuthEpoch.Add(1)
+	return value, nil
+}
+
 func startWeb(ctx context.Context, cfg config, listen func(string) (net.Listener, error), requests chan<- webRequest, tokenPath string) (*webService, error) {
 	if !cfg.Web.Enabled {
 		return nil, nil
@@ -168,6 +251,7 @@ func startWeb(ctx context.Context, cfg config, listen func(string) (net.Listener
 	if err != nil {
 		return nil, fmt.Errorf("web authentication: %w", err)
 	}
+	dashboardToken.Store(token)
 	listener, err := listen(net.JoinHostPort("", fmt.Sprint(cfg.Web.Port)))
 	if err != nil {
 		return nil, fmt.Errorf("web overlay listen: %w", err)
@@ -257,6 +341,29 @@ func startWeb(ctx context.Context, cfg config, listen func(string) (net.Listener
 		}
 		jsonReply(w, map[string]bool{"applied": true})
 	})
+	mux.HandleFunc("POST /api/forwarding", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body struct {
+			Mode      string      `json:"forward_mode"`
+			Overrides bool        `json:"manual_overrides"`
+			Excluded  []int       `json:"auto_excluded_ports"`
+			Ranges    []portRange `json:"auto_port_ranges"`
+			LocalIP   string      `json:"auto_local_ip"`
+		}
+		if err := decodeWebBody(w, r, &body); err != nil {
+			http.Error(w, "invalid forwarding settings: "+err.Error(), 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "forwarding", forwardMode: body.Mode, manualOverrides: body.Overrides, autoExcludedPorts: body.Excluded, autoPortRanges: body.Ranges, autoLocalIP: body.LocalIP})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"applied": true})
+	})
 	mux.HandleFunc("POST /api/notifications", func(w http.ResponseWriter, r *http.Request) {
 		if !validWebMutation(r) {
 			http.Error(w, "request origin or content type rejected", 403)
@@ -276,6 +383,72 @@ func startWeb(ctx context.Context, cfg config, listen func(string) (net.Listener
 			return
 		}
 		jsonReply(w, map[string]bool{"applied": true})
+	})
+	mux.HandleFunc("POST /api/setup", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body setupInput
+		if err := decodeWebBody(w, r, &body); err != nil {
+			http.Error(w, "invalid setup request", 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "setup", setup: body})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"accepted": true})
+	})
+	mux.HandleFunc("POST /api/web-settings", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body webConfig
+		if err := decodeWebBody(w, r, &body); err != nil {
+			http.Error(w, "invalid dashboard settings", 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "web_settings", webSettings: body})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"restart_required": true})
+	})
+	mux.HandleFunc("POST /api/connection", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		var body struct {
+			Action string `json:"action"`
+		}
+		if err := decodeWebBody(w, r, &body); err != nil {
+			http.Error(w, "invalid connection action", 400)
+			return
+		}
+		_, err := ask(r, webRequest{action: "connection", control: body.Action})
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		jsonReply(w, map[string]bool{"accepted": true})
+	})
+	mux.HandleFunc("POST /api/auth/rotate", func(w http.ResponseWriter, r *http.Request) {
+		if !validWebMutation(r) {
+			http.Error(w, "request origin or content type rejected", 403)
+			return
+		}
+		value, err := rotateWebToken(tokenPath)
+		if err != nil {
+			http.Error(w, "credential rotation failed", 500)
+			return
+		}
+		dashboardToken.Store(value)
+		jsonReply(w, map[string]bool{"rotated": true})
 	})
 	service.server = &http.Server{Handler: webSecurity(token, mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8 << 10}
 	service.wg.Add(1)
@@ -303,18 +476,127 @@ func (s *webService) Stop() {
 }
 
 func webSecurity(token string, next http.Handler) http.Handler {
+	type attempt struct {
+		failures int
+		until    time.Time
+	}
+	type session struct {
+		until time.Time
+		epoch uint64
+	}
+	var mu sync.Mutex
+	blocked := make(map[string]attempt)
+	sessions := make(map[string]session)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+		// The static shell contains no configuration or status. Serving it
+		// before authentication avoids browser-specific Basic prompt hangs.
+		if r.Method == "GET" && (r.URL.Path == "/" || r.URL.Path == "/app.js" || r.URL.Path == "/style.css") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		remote, _, _ := net.SplitHostPort(r.RemoteAddr)
+		mu.Lock()
+		entry := blocked[remote]
+		if time.Now().After(entry.until) {
+			entry = attempt{}
+		}
+		cookieValid := false
+		if cookie, err := r.Cookie("nbps5_session"); err == nil {
+			state, exists := sessions[cookie.Value]
+			cookieValid = exists && time.Now().Before(state.until) && state.epoch == dashboardAuthEpoch.Load()
+		}
+		limited := !cookieValid && entry.failures >= 5
+		if !limited && !cookieValid && r.URL.Path != "/api/auth-state" {
+			if len(blocked) > 256 {
+				blocked = make(map[string]attempt)
+			}
+			entry.failures++
+			entry.until = time.Now().Add(time.Minute)
+			blocked[remote] = entry
+		}
+		mu.Unlock()
+		if limited {
+			http.Error(w, "too many authentication attempts; retry later", 429)
+			return
+		}
+		current := token
+		if value, ok := dashboardToken.Load().(string); ok && value != "" {
+			current = value
+		}
+		if r.Method == "POST" && r.URL.Path == "/api/login" {
+			if !validWebMutation(r) {
+				http.Error(w, "request origin or content type rejected", 403)
+				return
+			}
+			var body struct {
+				Code string `json:"code"`
+			}
+			if err := decodeWebBody(w, r, &body); err != nil {
+				http.Error(w, "invalid login request", 400)
+				return
+			}
+			if subtle.ConstantTimeCompare([]byte(body.Code), []byte(current)) != 1 && !validPairingCode(body.Code) {
+				http.Error(w, "invalid access code", 401)
+				return
+			}
+			bytes := make([]byte, 32)
+			if _, err := rand.Read(bytes); err != nil {
+				http.Error(w, "login unavailable", 503)
+				return
+			}
+			id := hex.EncodeToString(bytes)
+			mu.Lock()
+			if len(sessions) >= 32 {
+				sessions = make(map[string]session)
+			}
+			sessions[id] = session{until: time.Now().Add(12 * time.Hour), epoch: dashboardAuthEpoch.Load()}
+			delete(blocked, remote)
+			mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "nbps5_session", Value: id, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: 12 * 60 * 60})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"authenticated":true}`)
+			return
+		}
+		if r.Method == "GET" && r.URL.Path == "/api/auth-state" {
+			valid := false
+			if cookie, err := r.Cookie("nbps5_session"); err == nil {
+				mu.Lock()
+				state, exists := sessions[cookie.Value]
+				valid = exists && time.Now().Before(state.until) && state.epoch == dashboardAuthEpoch.Load()
+				mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if valid {
+				_, _ = io.WriteString(w, `{"authenticated":true}`)
+			} else {
+				_, _ = io.WriteString(w, `{"authenticated":false}`)
+			}
+			return
+		}
+		if cookie, err := r.Cookie("nbps5_session"); err == nil {
+			mu.Lock()
+			state, exists := sessions[cookie.Value]
+			valid := exists && time.Now().Before(state.until) && state.epoch == dashboardAuthEpoch.Load()
+			mu.Unlock()
+			if valid {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		username, password, ok := r.BasicAuth()
-		if !ok || username != "netbird" || subtle.ConstantTimeCompare([]byte(password), []byte(token)) != 1 {
+		if !ok || username != "netbird" || subtle.ConstantTimeCompare([]byte(password), []byte(current)) != 1 {
 			w.Header().Set("WWW-Authenticate", `Basic realm="NetBird PS5"`)
 			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
 		}
+		mu.Lock()
+		delete(blocked, remote)
+		mu.Unlock()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -326,7 +608,7 @@ func validWebMutation(r *http.Request) bool {
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || u.Scheme != "http" || u.Host != r.Host {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host != r.Host || (r.TLS != nil && u.Scheme != "https") {
 			return false
 		}
 	}

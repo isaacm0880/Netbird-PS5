@@ -38,13 +38,18 @@ type udpRule struct {
 }
 
 type udpForwardManager struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	listen func(string) (net.PacketConn, error)
-	global chan struct{}
-	rules  []*udpRule
-	stats  map[string]*udpCounters
-	wg     sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
+	listen       func(string) (net.PacketConn, error)
+	global       chan struct{}
+	rules        []*udpRule
+	stats        map[string]*udpCounters
+	autoConfig   *atomic.Pointer[config]
+	autoMu       sync.Mutex
+	autoSessions map[net.Conn]struct{}
+	autoPorts    map[int]int
+	autoStats    map[int]*udpCounters
+	wg           sync.WaitGroup
 }
 
 func newUDPForwardManager(parent context.Context, cfg config, listen func(string) (net.PacketConn, error), previous map[string]*udpCounters) *udpForwardManager {
@@ -52,10 +57,13 @@ func newUDPForwardManager(parent context.Context, cfg config, listen func(string
 	if previous == nil {
 		previous = make(map[string]*udpCounters)
 	}
-	return &udpForwardManager{ctx: ctx, cancel: cancel, listen: listen, global: make(chan struct{}, cfg.GlobalUDPSessionLimit), stats: previous}
+	return &udpForwardManager{ctx: ctx, cancel: cancel, listen: listen, global: make(chan struct{}, cfg.GlobalUDPSessionLimit), stats: previous, autoSessions: make(map[net.Conn]struct{}), autoPorts: make(map[int]int), autoStats: make(map[int]*udpCounters)}
 }
 
 func (m *udpForwardManager) Start(cfg config) error {
+	if cfg.ForwardMode == "disabled" || (cfg.ForwardMode == "automatic" && !cfg.ManualOverrides) {
+		return nil
+	}
 	for _, f := range cfg.UDPForwards {
 		pc, err := m.listen(net.JoinHostPort("", strconv.Itoa(f.NetbirdPort)))
 		if err != nil {
@@ -213,6 +221,11 @@ func (m *udpForwardManager) replyLoop(rule *udpRule, key string, session *udpSes
 
 func (m *udpForwardManager) Stop() {
 	m.cancel()
+	m.autoMu.Lock()
+	for conn := range m.autoSessions {
+		_ = conn.Close()
+	}
+	m.autoMu.Unlock()
 	for _, rule := range m.rules {
 		_ = rule.overlay.Close()
 		rule.mu.Lock()
