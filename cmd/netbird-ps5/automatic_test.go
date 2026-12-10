@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -200,4 +201,33 @@ func TestDisabledModeHasNoServiceListeners(t *testing.T) {
 	if len(m.specs(cfg)) != 0 {
 		t.Fatal("disabled mode opened service listeners")
 	}
+}
+
+func TestAutomaticPortCachesEvictInactiveEntries(t *testing.T) {
+	cfg := config{ForwardMode: "automatic", AutoLocalIP: "127.0.0.1", GlobalConnectionLimit: 2, GlobalUDPSessionLimit: 2, runtime: runtimeOptions{connectTimeout: 20 * time.Millisecond, idleTimeout: time.Second}}
+	tcp := newForwardManager(context.Background(), cfg, nil)
+	for port := 2000; port < 2256; port++ {
+		tcp.autoLive[port] = &liveListener{}
+		tcp.stats[fmt.Sprintf("auto-%d", port)] = &forwardCounters{}
+	}
+	server, peer := net.Pipe()
+	tcp.handleAutomatic(server, 2256)
+	_ = peer.Close()
+	if len(tcp.autoLive) != 256 || tcp.autoLive[2256] == nil {
+		t.Fatal("inactive TCP port was not evicted")
+	}
+	tcp.Stop()
+	udp := newUDPForwardManager(context.Background(), cfg, nil, nil)
+	udp.autoConfig = &tcp.autoConfig
+	for port := 3000; port < 3256; port++ {
+		udp.autoStats[port] = &udpCounters{}
+		udp.autoPorts[port] = 0
+	}
+	server, peer = net.Pipe()
+	udp.handleAutomatic(server, 3256)
+	_ = peer.Close()
+	if len(udp.autoStats) != 256 || udp.autoStats[3256] == nil {
+		t.Fatal("inactive UDP port was not evicted")
+	}
+	udp.Stop()
 }

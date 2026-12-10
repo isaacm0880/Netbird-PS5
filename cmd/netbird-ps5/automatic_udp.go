@@ -43,10 +43,19 @@ func (m *udpForwardManager) handleAutomatic(conn net.Conn, port uint16) {
 	stats := m.autoStats[int(port)]
 	if stats == nil {
 		if len(m.autoStats) >= 256 {
-			m.autoMu.Unlock()
-			<-m.global
-			_ = conn.Close()
-			return
+			for previousPort, previous := range m.autoStats {
+				if previous.active.Load() == 0 && m.autoPorts[previousPort] == 0 {
+					delete(m.autoStats, previousPort)
+					delete(m.autoPorts, previousPort)
+					break
+				}
+			}
+			if len(m.autoStats) >= 256 {
+				m.autoMu.Unlock()
+				<-m.global
+				_ = conn.Close()
+				return
+			}
 		}
 		stats = &udpCounters{}
 		m.autoStats[int(port)] = stats

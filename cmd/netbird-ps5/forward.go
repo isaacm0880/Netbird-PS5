@@ -59,6 +59,7 @@ type liveListener struct {
 	listener net.Listener
 	spec     atomic.Pointer[listenerSpec]
 	active   atomic.Int64
+	pending  atomic.Int64
 	retired  atomic.Bool
 }
 

@@ -44,13 +44,23 @@ func (m *forwardManager) handleAutomatic(conn net.Conn, port uint16) {
 	live := m.autoLive[int(port)]
 	if live == nil {
 		if len(m.autoLive) >= 256 {
-			m.mu.Unlock()
-			_ = conn.Close()
-			return
+			for previousPort, previous := range m.autoLive {
+				if previous.active.Load() == 0 && previous.pending.Load() == 0 {
+					delete(m.autoLive, previousPort)
+					delete(m.stats, fmt.Sprintf("auto-%d", previousPort))
+					break
+				}
+			}
+			if len(m.autoLive) >= 256 {
+				m.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
 		}
 		live = &liveListener{}
 		m.autoLive[int(port)] = live
 	}
+	live.pending.Add(1)
 	name := fmt.Sprintf("auto-%d", port)
 	stats := m.stats[name]
 	if stats == nil {
@@ -58,6 +68,7 @@ func (m *forwardManager) handleAutomatic(conn net.Conn, port uint16) {
 		m.stats[name] = stats
 	}
 	m.mu.Unlock()
+	defer live.pending.Add(-1)
 	limit := 8
 	if limit > cfg.GlobalConnectionLimit {
 		limit = cfg.GlobalConnectionLimit
